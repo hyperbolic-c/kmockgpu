@@ -1,0 +1,22 @@
+# Local reference repositories (not part of kmockgpu source tree)
+/k8s-test-infra/
+/mock-device-plugin/
+
+# Build artifacts & binaries
+/bin/
+/dist/
+*.so
+*.so.*
+*.a
+*.o
+*.probe
+*.test
+*.out
+coverage.txt
+
+# OS & editor files
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
