@@ -751,11 +751,13 @@ func (a *NodeAgent) buildImmutableViewLocked() model.ImmutableView {
 		devsCopy := make([]model.DeviceSpec, len(inv.Devices))
 		caps := make([]model.DeviceCapacity, len(inv.Devices))
 		for i, d := range inv.Devices {
-			// Sync authoritative health & bus presence from FaultEngine.
+			// Sync authoritative health, bus presence & driver-init state from FaultEngine (E11).
 			if fd, ok := a.faultEngine.DeviceState(d.Identity.UID); ok {
 				d.Healthy = fd.Healthy
 				d.BusPresent = fd.BusPresent
 			}
+			d.DriverInitFailed = a.faultEngine.DeviceDriverInitFailed(d.Identity.UID)
+			d.ActiveFaultCodes = a.faultEngine.ActiveFaultCodes(d.Identity.UID)
 			// Synthetic telemetry from Allocation Ledger.
 			d.AllocatedMemoryBytes = allocMemByDev[d.Identity.UID]
 			d.AllocatedComputeBP = allocBPByDev[d.Identity.UID]
@@ -834,6 +836,8 @@ func (u *udsSurface) Apply(_ context.Context, view model.ImmutableView) error {
 		healthMap[uid] = state.DeviceHealthSnapshot{
 			Healthy:              d.Healthy,
 			BusPresent:           d.BusPresent,
+			DriverInitFailed:     d.DriverInitFailed,
+			FaultCodes:           append([]string(nil), d.ActiveFaultCodes...),
 			TemperatureMilliC:    d.TemperatureMilliC,
 			PowerUsageMilliWatts: d.PowerUsageMilliWatts,
 		}

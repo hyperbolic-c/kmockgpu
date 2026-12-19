@@ -122,6 +122,34 @@ jobs:
           nm -D --defined-only ./dist/mokka-strict/libnvidia-ml.so.1 | grep -q "nvmlInit_v2"
           nm -D --defined-only ./dist/mokka-strict/libnvidia-ml.so.1 | grep -q "nvmlDeviceGetCount_v2"
 
+  c-shims-and-abi:
+    name: Phase 2 C Shims (libkmock_client, libdcmi.so, libmockfs.so) & ABI
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build all C shims & verify SONAME + exported DCMI ABI symbols
+        run: |
+          make -C shims clean all
+          ls -lh shims/build/
+          readelf -d shims/build/libdcmi.so | grep -q "SONAME.*libdcmi.so"
+          readelf -d shims/build/libmockfs.so | grep -q "SONAME.*libmockfs.so"
+          nm -D --defined-only shims/build/libdcmi.so | grep -q "dcmi_init"
+          nm -D --defined-only shims/build/libdcmi.so | grep -q "dcmi_get_card_list"
+          nm -D --defined-only shims/build/libdcmi.so | grep -q "dcmi_get_device_health"
+          nm -D --defined-only shims/build/libdcmi.so | grep -q "dcmi_get_device_errorcode_v2"
+          nm -D --defined-only shims/build/libdcmi.so | grep -q "dcmi_get_device_memory_info_v3"
+
+      - name: Run Phase 2 live C-to-Go ABI, E11 & E15 test suite (-race)
+        run: go test -race -count=1 -v ./tests/phase2/...
+
   kind-e2e:
     name: Kind Cluster Live E2E (Kubelet gRPC + VAP + 4-Vendor L1-A)
     runs-on: ubuntu-latest

@@ -1,0 +1,37 @@
+apiVersion: kmockgpu.io/v1alpha1
+kind: MockNodeProfile
+metadata:
+  name: ascend-l2-dcmi
+spec:
+  kernelLog:
+    mode: simulated
+    hostWriteAuthorized: false
+  acceleratorGroups:
+    - name: ascend-910b4-l2-pool
+      vendor: ascend
+      fidelity: l2
+      model: Ascend910B4
+      driverVersion: "24.1.rc3"
+      count: 4
+      slots:
+        - { slotKey: npu-0, pciBDF: "0000:81:00.0", numaNode: 0, networkID: 0 }
+        - { slotKey: npu-1, pciBDF: "0000:82:00.0", numaNode: 0, networkID: 1 }
+        - { slotKey: npu-2, pciBDF: "0000:83:00.0", numaNode: 1, networkID: 2 }
+        - { slotKey: npu-3, pciBDF: "0000:84:00.0", numaNode: 1, networkID: 3 }
+      resources:
+        physical:
+          memoryBytes: 34359738368 # 32 GiB
+          powerLimitMilliWatts: 310000
+        allocatable:
+          memoryBytes: 34359738368
+          computeBasisPoints: 10000
+        registration:
+          maxListAndWatchBytes: 3145728
+          includeTopology: true
+      ownershipPlan:
+        resources:
+          - resourceName: huawei.com/Ascend910B4
+            publisher: external # Native ascend-device-plugin owns registration in L2 mode
+            allocationEngine: device-plugin
+        metricsPublisher: external # Native npu-exporter consumes libdcmi.so via ManagementView
+        hardwareSurfaces: kmockgpu

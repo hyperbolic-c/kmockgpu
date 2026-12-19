@@ -544,13 +544,13 @@ spec:
   acceleratorGroups:
     - { name: g1, vendor: nvidia, fidelity: lx, model: A100, count: 1, resources: { physical: { memoryBytes: 1073741824 } } }
 `},
-			{"ascend_l2_not_supported", `
+			{"metax_l2_gated_on_grade_d_sdk", `
 apiVersion: kmockgpu.io/v1alpha1
 kind: MockNodeProfile
 metadata: { name: bad2 }
 spec:
   acceleratorGroups:
-    - { name: g1, vendor: ascend, fidelity: l2, model: Ascend910B4, count: 1, resources: { physical: { memoryBytes: 1073741824 } } }
+    - { name: g1, vendor: metax, fidelity: l2, model: C500, count: 1, resources: { physical: { memoryBytes: 1073741824 } } }
 `},
 			{"invalid_hami_version", `
 apiVersion: kmockgpu.io/v1alpha1

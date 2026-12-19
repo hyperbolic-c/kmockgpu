@@ -24,6 +24,8 @@ type DeviceSpec struct {
 	PowerUsageMilliWatts int64          `json:"powerUsageMilliWatts"`
 	Healthy              bool           `json:"healthy"`
 	BusPresent           bool           `json:"busPresent"`
+	DriverInitFailed     bool           `json:"driverInitFailed,omitempty"`
+	ActiveFaultCodes     []string       `json:"activeFaultCodes,omitempty"`
 	AllocatedMemoryBytes uint64         `json:"allocatedMemoryBytes"`
 	AllocatedComputeBP   int64          `json:"allocatedComputeBP"`
 }

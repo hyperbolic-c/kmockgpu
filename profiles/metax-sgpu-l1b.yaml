@@ -1,0 +1,51 @@
+apiVersion: kmockgpu.io/v1alpha1
+kind: MockNodeProfile
+metadata:
+  name: metax-sgpu-l1b
+spec:
+  kernelLog:
+    mode: simulated
+    hostWriteAuthorized: false
+  acceleratorGroups:
+    - name: metax-c500-sgpu-pool
+      vendor: metax
+      fidelity: l1
+      model: MetaX-C500
+      driverVersion: "2.27.0"
+      count: 4
+      slots:
+        - { slotKey: mx-0, pciBDF: "0000:51:00.0", numaNode: 0, networkID: 0 }
+        - { slotKey: mx-1, pciBDF: "0000:52:00.0", numaNode: 0, networkID: 1 }
+        - { slotKey: mx-2, pciBDF: "0000:53:00.0", numaNode: 1, networkID: 2 }
+        - { slotKey: mx-3, pciBDF: "0000:54:00.0", numaNode: 1, networkID: 3 }
+      resources:
+        physical:
+          memoryBytes: 68719476736 # 64 GiB
+          powerLimitMilliWatts: 350000
+        allocatable:
+          memoryBytes: 68719476736
+          computeBasisPoints: 10000
+        registration:
+          maxListAndWatchBytes: 3145728
+          includeTopology: true
+      hami:
+        enabled: true
+        compatibilityVersion: v2.11.1
+      ownershipPlan:
+        resources:
+          - resourceName: metax-tech.com/sgpu
+            publisher: kmockgpu
+            allocationEngine: device-plugin
+          - resourceName: metax-tech.com/vcore
+            publisher: kmockgpu
+            allocationEngine: device-plugin
+          - resourceName: metax-tech.com/vmemory
+            publisher: kmockgpu
+            allocationEngine: device-plugin
+        annotations:
+          - key: metax-tech.com/node-gpu-devices
+            role: single-publisher
+          - key: hami.io/metax-sgpu-devices-allocated
+            role: protocol-coordinator
+        metricsPublisher: kmockgpu
+        hardwareSurfaces: disabled

@@ -28,12 +28,14 @@ const (
 	ScopeAllocation ViewScope = "allocation"
 )
 
-// DeviceHealthSnapshot records authoritative per-device health & telemetry inside AllocationSnapshot (P1-07).
+// DeviceHealthSnapshot records authoritative per-device health & telemetry inside AllocationSnapshot (P1-07, E11).
 type DeviceHealthSnapshot struct {
-	Healthy              bool  `json:"healthy"`
-	BusPresent           bool  `json:"busPresent"`
-	TemperatureMilliC    int64 `json:"temperatureMilliC"`
-	PowerUsageMilliWatts int64 `json:"powerUsageMilliWatts"`
+	Healthy              bool     `json:"healthy"`
+	BusPresent           bool     `json:"busPresent"`
+	DriverInitFailed     bool     `json:"driverInitFailed,omitempty"`
+	FaultCodes           []string `json:"faultCodes,omitempty"`
+	TemperatureMilliC    int64    `json:"temperatureMilliC"`
+	PowerUsageMilliWatts int64    `json:"powerUsageMilliWatts"`
 }
 
 // AllocationSnapshot is atomically written (rename) into /run/kmockgpu/allocations/<set-uid>/snapshot.json
@@ -46,6 +48,7 @@ type AllocationSnapshot struct {
 	AllocationSetUID string                          `json:"allocationSetUID,omitempty"`
 	GeneratedAt      time.Time                       `json:"generatedAt"`
 	ExpiresAt        time.Time                       `json:"expiresAt"`
+	DriverInitFailed bool                            `json:"driverInitFailed,omitempty"`
 	VisibleDevices   []model.AllocationEntry         `json:"visibleDevices"`
 	DeviceHealth     map[string]DeviceHealthSnapshot `json:"deviceHealth,omitempty"`
 }
@@ -431,11 +434,15 @@ func (s *ScopedServer) RenewActiveSnapshots(healthByUID map[string]DeviceHealthS
 		cp := *snap
 		cp.GeneratedAt = now
 		cp.ExpiresAt = now.Add(s.snapshotTTL)
+		cp.DriverInitFailed = false
 		if len(healthByUID) > 0 {
 			cp.DeviceHealth = make(map[string]DeviceHealthSnapshot, len(cp.VisibleDevices))
 			for _, e := range cp.VisibleDevices {
 				if h, found := healthByUID[e.DeviceUID]; found {
 					cp.DeviceHealth[e.DeviceUID] = h
+					if h.DriverInitFailed {
+						cp.DriverInitFailed = true
+					}
 				}
 			}
 		}

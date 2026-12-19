@@ -174,11 +174,13 @@ func BuildWholeCardInventory(
 func KmockOwnedWholeCardResource(group v1alpha1.AcceleratorGroupSpec, fallback string) (string, bool) {
 	for _, r := range group.OwnershipPlan.Resources {
 		if r.Publisher == ownership.PublisherKmockGPU {
-			// Skip virtual memory/core suffixes when finding the whole-card resource.
+			// Skip virtual memory/core suffixes when finding the primary resource.
 			if strings.HasSuffix(r.ResourceName, "-memory") ||
 				strings.HasSuffix(r.ResourceName, "-core") ||
 				strings.HasSuffix(r.ResourceName, "gpumem") ||
-				strings.HasSuffix(r.ResourceName, "gpucores") {
+				strings.HasSuffix(r.ResourceName, "gpucores") ||
+				strings.HasSuffix(r.ResourceName, "/vcore") ||
+				strings.HasSuffix(r.ResourceName, "/vmemory") {
 				continue
 			}
 			return r.ResourceName, true

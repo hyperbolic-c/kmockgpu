@@ -237,8 +237,8 @@ func (p *MockNodeProfile) Validate() error {
 		default:
 			errs = append(errs, fmt.Errorf("group %q has invalid fidelity %q (allowed: l1|l2)", g.Name, g.Fidelity))
 		}
-		if g.Fidelity == ownership.FidelityL2 && g.Vendor != model.VendorNVIDIA {
-			errs = append(errs, fmt.Errorf("group %q requests fidelity=l2 for vendor %q, which is not yet supported in Phase 1 (gated by SDK acquisition)", g.Name, g.Vendor))
+		if g.Fidelity == ownership.FidelityL2 && g.Vendor != model.VendorNVIDIA && g.Vendor != model.VendorAscend {
+			errs = append(errs, fmt.Errorf("group %q requests fidelity=l2 for vendor %q, which remains gated on Grade-D SDK header acquisition (only nvidia and ascend L2 are Grade-B verified)", g.Name, g.Vendor))
 		}
 		for _, r := range g.OwnershipPlan.Resources {
 			switch r.Publisher {

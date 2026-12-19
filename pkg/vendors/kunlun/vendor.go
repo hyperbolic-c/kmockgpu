@@ -38,8 +38,8 @@ func (p *Plugin) ID() model.VendorID { return model.VendorKunlunXin }
 func (p *Plugin) Capabilities() vendors.Capabilities {
 	return vendors.Capabilities{
 		L1WholeCard: true,
-		L1HAMi:      false, // Prototype in Phase 1B, full closure in Phase 2
-		L2Hardware:  false, // Gated on xpuml.h SDK acquisition
+		L1HAMi:      true,  // Phase 2 full whole-card & vXPU HAMi v2.11.1 closure
+		L2Hardware:  false, // Gated on official xpuml.h SDK acquisition (Grade D -> B)
 		UnifiedCLI:  true,
 		Metrics:     true,
 	}

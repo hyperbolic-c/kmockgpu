@@ -162,6 +162,8 @@ func main() {
 					hmap[uid] = state.DeviceHealthSnapshot{
 						Healthy:              d.Healthy,
 						BusPresent:           d.BusPresent,
+						DriverInitFailed:     d.DriverInitFailed,
+						FaultCodes:           append([]string(nil), d.ActiveFaultCodes...),
 						TemperatureMilliC:    d.TemperatureMilliC,
 						PowerUsageMilliWatts: d.PowerUsageMilliWatts,
 					}

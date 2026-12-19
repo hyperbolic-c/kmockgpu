@@ -37,7 +37,7 @@ func (p *Plugin) Capabilities() vendors.Capabilities {
 	return vendors.Capabilities{
 		L1WholeCard: true,
 		L1HAMi:      true,
-		L2Hardware:  false, // Gated on Phase 2 SDK evidence (docs/vendors/acquisition-checklist.md)
+		L2Hardware:  true, // Phase 2 Grade-B libdcmi.so Thin C Shim + unified PCI/chardev surface
 		UnifiedCLI:  true,
 		Metrics:     true,
 	}

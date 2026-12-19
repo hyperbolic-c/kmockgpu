@@ -1,0 +1,48 @@
+apiVersion: kmockgpu.io/v1alpha1
+kind: MockNodeProfile
+metadata:
+  name: kunlun-vxpu-l1b
+spec:
+  kernelLog:
+    mode: simulated
+    hostWriteAuthorized: false
+  acceleratorGroups:
+    - name: kunlun-r300-vxpu-pool
+      vendor: kunlunxin
+      fidelity: l1
+      model: KunlunXin-R300
+      driverVersion: "4.0.21"
+      count: 4
+      slots:
+        - { slotKey: xpu-0, pciBDF: "0000:61:00.0", numaNode: 0, networkID: 0 }
+        - { slotKey: xpu-1, pciBDF: "0000:62:00.0", numaNode: 0, networkID: 1 }
+        - { slotKey: xpu-2, pciBDF: "0000:63:00.0", numaNode: 1, networkID: 2 }
+        - { slotKey: xpu-3, pciBDF: "0000:64:00.0", numaNode: 1, networkID: 3 }
+      resources:
+        physical:
+          memoryBytes: 34359738368 # 32 GiB
+          powerLimitMilliWatts: 300000
+        allocatable:
+          memoryBytes: 34359738368
+          computeBasisPoints: 10000
+        registration:
+          maxListAndWatchBytes: 3145728
+          includeTopology: true
+      hami:
+        enabled: true
+        compatibilityVersion: v2.11.1
+      ownershipPlan:
+        resources:
+          - resourceName: kunlunxin.com/vxpu
+            publisher: kmockgpu
+            allocationEngine: device-plugin
+          - resourceName: kunlunxin.com/vxpu-memory
+            publisher: kmockgpu
+            allocationEngine: device-plugin
+        annotations:
+          - key: hami.io/node-register-xpu
+            role: single-publisher
+          - key: hami.io/xpu-devices-allocated
+            role: protocol-coordinator
+        metricsPublisher: kmockgpu
+        hardwareSurfaces: disabled

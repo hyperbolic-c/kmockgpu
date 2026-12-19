@@ -263,10 +263,58 @@ func (e *Engine) recomputeDeviceHealthLocked(d *model.DeviceCapacity) {
 		case FaultDeviceBusAbsent:
 			d.Healthy = false
 			d.BusPresent = false
-		case FaultDeviceLost, FaultECCDoubleBit, FaultContainedError:
+		case FaultDeviceLost, FaultECCDoubleBit, FaultContainedError, FaultDriverInitFail:
+			// NOTE (E11): FaultDriverInitFail keeps d.BusPresent=true so PCI sysfs still discovers hardware,
+			// while blocking new allocations and signaling management library Init() to return driver failure!
 			d.Healthy = false
 		}
 	}
+}
+
+// DeviceDriverInitFailed returns true when FaultDriverInitFail is active on deviceUID (E11).
+func (e *Engine) DeviceDriverInitFailed(deviceUID string) bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	_, ok := e.activeFaults[deviceUID][FaultDriverInitFail]
+	return ok
+}
+
+// ActiveFaultCodes returns deterministic vendor-consumable fault codes active on deviceUID (E11 / ECC).
+func (e *Engine) ActiveFaultCodes(deviceUID string) []string {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	fm := e.activeFaults[deviceUID]
+	if len(fm) == 0 {
+		return nil
+	}
+	var out []string
+	for _, ft := range []FaultType{
+		FaultDriverInitFail,
+		FaultDeviceBusAbsent,
+		FaultDeviceLost,
+		FaultECCDoubleBit,
+		FaultPageRetirement,
+		FaultContainedError,
+	} {
+		if _, ok := fm[ft]; !ok {
+			continue
+		}
+		switch ft {
+		case FaultDriverInitFail:
+			out = append(out, "DRIVER_INIT_FAIL")
+		case FaultDeviceBusAbsent:
+			out = append(out, "DEVICE_BUS_ABSENT")
+		case FaultDeviceLost:
+			out = append(out, "DEVICE_LOST")
+		case FaultECCDoubleBit:
+			out = append(out, "0x80E01801", "XID_48")
+		case FaultPageRetirement:
+			out = append(out, "XID_63")
+		case FaultContainedError:
+			out = append(out, "XID_94")
+		}
+	}
+	return out
 }
 
 func (e *Engine) appendEventLocked(ev FaultEvent) {

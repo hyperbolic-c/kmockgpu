@@ -5,8 +5,10 @@
 # Build artifacts & binaries
 /bin/
 /dist/
+/shims/build/
 *.so
 *.so.*
+*.dylib
 *.a
 *.o
 *.probe
