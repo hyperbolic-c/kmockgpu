@@ -28,6 +28,7 @@ git clone --quiet "${MOKKA_SRC}" "${WORK_DIR}/mokka"
 git -C "${WORK_DIR}/mokka" apply "${PATCH_FILE}"
 
 mkdir -p "${OUT_DIR}"
+OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
 echo "==> Building libnvidia-ml.so.1 with baked kmockStrictIsolation=true..."
 (
   cd "${WORK_DIR}/mokka/pkg/gpu/mocknvml/bridge"

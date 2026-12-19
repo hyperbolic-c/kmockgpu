@@ -118,21 +118,21 @@ type ListAndWatchFrame struct {
 type managedPlugin struct {
 	pluginapi.UnimplementedDevicePluginServer
 
-	mu            sync.RWMutex
-	resourceName  string
-	socketName    string
-	socketPath    string
-	listener      net.Listener
-	grpcServer    *grpc.Server
-	maxBytes      int
-	includeTopo   bool
-	revision      uint64
-	latestFrame   *ListAndWatchFrame
-	deviceIDSet   map[string]bool // Exact set of KubeletDevIDs belonging to THIS resource (P0-11)
-	subscribers   map[chan ListAndWatchFrame]struct{}
-	allocHandler  AllocationHandler
-	registeredIno uint64 // Last kubelet.sock inode successfully registered (P1-01)
-	closed        bool
+	mu                sync.RWMutex
+	resourceName      string
+	socketName        string
+	socketPath        string
+	listener          net.Listener
+	grpcServer        *grpc.Server
+	maxBytes          int
+	includeTopo       bool
+	revision          uint64
+	latestFrame       *ListAndWatchFrame
+	deviceIDSet       map[string]bool // Exact set of KubeletDevIDs belonging to THIS resource (P0-11)
+	subscribers       map[chan ListAndWatchFrame]struct{}
+	allocHandler      AllocationHandler
+	registeredKubelet fileIdentity // Last kubelet.sock identity (inode + mtime) successfully registered (P1-01)
+	closed            bool
 }
 
 func (p *managedPlugin) startServerLocked() error {
@@ -484,7 +484,7 @@ func (m *DevicePluginManager) ReconcileResources(ctx context.Context, revision u
 		}
 	}
 
-	curKubeletIno, _ := statInode(m.kubeletSockPath)
+	curKubeletID := statFileIdentity(m.kubeletSockPath)
 
 	for resName, item := range prepared {
 		plug, exists := m.plugins[resName]
@@ -518,7 +518,7 @@ func (m *DevicePluginManager) ReconcileResources(ctx context.Context, revision u
 					delete(m.plugins, resName)
 					return fmt.Errorf("register resource %q with kubelet: %w", resName, err)
 				}
-				plug.registeredIno = curKubeletIno
+				plug.registeredKubelet = curKubeletID
 				m.regCount++
 			}
 		} else {
@@ -559,16 +559,16 @@ func (m *DevicePluginManager) Allocate(ctx context.Context, req RawAllocateReque
 	return handler(ctx, req)
 }
 
-// CheckKubeletRestart inspects BOTH kubelet.sock inode AND every plugin's own socket existence (P1-01):
-//   - If kubelet deleted plugin sockets on restart or kubelet.sock inode changed, recreates & re-serves the gRPC endpoint
-//   - Only advances registeredIno AFTER Register() succeeds so transient failures retry on subsequent checks
+// CheckKubeletRestart inspects BOTH kubelet.sock identity (inode + mtime) AND every plugin's own socket existence (P1-01):
+//   - If kubelet deleted plugin sockets on restart or kubelet.sock was recreated (even reusing the same inode), recreates & re-serves the gRPC endpoint
+//   - Only advances registeredKubelet AFTER Register() succeeds so transient failures retry on subsequent checks
 //   - Never returns a fake re-registration count when registrar is nil
 func (m *DevicePluginManager) CheckKubeletRestart(ctx context.Context) (reRegistered int, err error) {
 	if m.kubeletSockPath == "" {
 		return 0, nil
 	}
-	ino, ok := statInode(m.kubeletSockPath)
-	if !ok {
+	curID := statFileIdentity(m.kubeletSockPath)
+	if !curID.valid {
 		return 0, nil
 	}
 
@@ -593,8 +593,8 @@ func (m *DevicePluginManager) CheckKubeletRestart(ctx context.Context) (reRegist
 		plug := m.plugins[name]
 		_, sockErr := os.Stat(plug.socketPath)
 		sockMissing := os.IsNotExist(sockErr)
-		kubeletChanged := plug.registeredIno != 0 && ino != plug.registeredIno
-		neverRegistered := plug.registeredIno == 0
+		kubeletChanged := plug.registeredKubelet.valid && curID != plug.registeredKubelet
+		neverRegistered := !plug.registeredKubelet.valid
 
 		if !sockMissing && !kubeletChanged && !neverRegistered {
 			continue
@@ -617,12 +617,12 @@ func (m *DevicePluginManager) CheckKubeletRestart(ctx context.Context) (reRegist
 			ResourceName: plug.resourceName,
 			RegisteredAt: time.Now().UTC(),
 		}); rerr != nil {
-			// Do NOT update plug.registeredIno so next tick retries!
+			// Do NOT update plug.registeredKubelet so next tick retries!
 			errs = append(errs, fmt.Errorf("re-register %q after kubelet restart: %w", name, rerr))
 			continue
 		}
 
-		plug.registeredIno = ino
+		plug.registeredKubelet = curID
 		m.regCount++
 		reRegistered++
 	}
@@ -686,13 +686,27 @@ func sanitizeSocketName(resourceName string) string {
 	return "kmockgpu-" + r.Replace(resourceName) + ".sock"
 }
 
-func statInode(path string) (uint64, bool) {
+type fileIdentity struct {
+	ino         uint64
+	modTimeNano int64
+	valid       bool
+}
+
+func statFileIdentity(path string) fileIdentity {
 	if path == "" {
-		return 0, false
+		return fileIdentity{}
 	}
-	var st syscall.Stat_t
-	if err := syscall.Stat(path, &st); err != nil {
-		return 0, false
+	fi, err := os.Stat(path)
+	if err != nil {
+		return fileIdentity{}
 	}
-	return st.Ino, true
+	var ino uint64
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok && st != nil {
+		ino = st.Ino
+	}
+	return fileIdentity{
+		ino:         ino,
+		modTimeNano: fi.ModTime().UnixNano(),
+		valid:       true,
+	}
 }

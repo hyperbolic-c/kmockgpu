@@ -178,12 +178,14 @@ func TestE06_KubeletRestartAutoReregisterNoDuplicateLedger(t *testing.T) {
 	}
 	beforeSummary := na.FaultEngine().Summary()
 
-	// Simulate kubelet restart: remove old kubelet.sock and create a brand-new file with a new inode!
-	_ = os.Remove(kubeletSock)
+	// Simulate kubelet restart: create the replacement socket BEFORE atomically replacing
+	// kubelet.sock so Linux ext4/tmpfs cannot reuse the unlinked inode immediately, and advance mtime.
 	newKubeletTmp := filepath.Join(base, "kubelet.sock.new")
 	if err := os.WriteFile(newKubeletTmp, []byte("v2-restarted"), 0o600); err != nil {
 		t.Fatalf("create new kubelet.sock: %v", err)
 	}
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(newKubeletTmp, future, future)
 	if err := os.Rename(newKubeletTmp, kubeletSock); err != nil {
 		t.Fatalf("rename kubelet.sock: %v", err)
 	}
