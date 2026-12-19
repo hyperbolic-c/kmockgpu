@@ -1,0 +1,42 @@
+{{- if .Values.rbac.create }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kmockgpu-agent
+  namespace: {{ .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kmockgpu-agent
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list", "watch", "patch"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+  {{- if .Values.rbac.l1bHAMiEnabled }}
+  # Required for L1-B HAMi Pod allocation annotation coordination (§6.1).
+  # Pair with ValidatingAdmissionPolicy (validatingAdmissionPolicy.enabled=true) in hardened clusters.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch", "patch"]
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kmockgpu-agent
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kmockgpu-agent
+subjects:
+  - kind: ServiceAccount
+    name: kmockgpu-agent
+    namespace: {{ .Release.Namespace }}
+{{- end }}

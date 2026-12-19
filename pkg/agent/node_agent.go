@@ -1,0 +1,962 @@
+package agent
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/hyperbolic-c/kmockgpu/api/v1alpha1"
+	"github.com/hyperbolic-c/kmockgpu/pkg/fault"
+	"github.com/hyperbolic-c/kmockgpu/pkg/inject"
+	"github.com/hyperbolic-c/kmockgpu/pkg/inject/mokka"
+	"github.com/hyperbolic-c/kmockgpu/pkg/l1"
+	"github.com/hyperbolic-c/kmockgpu/pkg/ledger"
+	"github.com/hyperbolic-c/kmockgpu/pkg/model"
+	"github.com/hyperbolic-c/kmockgpu/pkg/ownership"
+	"github.com/hyperbolic-c/kmockgpu/pkg/security"
+	"github.com/hyperbolic-c/kmockgpu/pkg/state"
+	"github.com/hyperbolic-c/kmockgpu/pkg/vendors"
+	"github.com/hyperbolic-c/kmockgpu/pkg/vendors/defaults"
+)
+
+// NodeMetadataClient abstracts patching & cleaning up ONLY kmockgpu-managed Node labels/annotations (E17).
+type NodeMetadataClient interface {
+	PatchManagedMetadata(ctx context.Context, nodeName string, labels, annotations map[string]string) error
+	RemoveManagedMetadata(ctx context.Context, nodeName string, labelKeys, annotationKeys []string) error
+}
+
+// MemoryNodeMetadataClient is an in-memory NodeMetadataClient preserving unmanaged external labels/annotations.
+type MemoryNodeMetadataClient struct {
+	mu          sync.Mutex
+	Labels      map[string]string
+	Annotations map[string]string
+}
+
+func NewMemoryNodeMetadataClient(initialLabels, initialAnnos map[string]string) *MemoryNodeMetadataClient {
+	c := &MemoryNodeMetadataClient{
+		Labels:      make(map[string]string),
+		Annotations: make(map[string]string),
+	}
+	for k, v := range initialLabels {
+		c.Labels[k] = v
+	}
+	for k, v := range initialAnnos {
+		c.Annotations[k] = v
+	}
+	return c
+}
+
+func (c *MemoryNodeMetadataClient) PatchManagedMetadata(_ context.Context, _ string, labels, annotations map[string]string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k, v := range labels {
+		c.Labels[k] = v
+	}
+	for k, v := range annotations {
+		c.Annotations[k] = v
+	}
+	return nil
+}
+
+func (c *MemoryNodeMetadataClient) RemoveManagedMetadata(_ context.Context, _ string, labelKeys, annotationKeys []string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, k := range labelKeys {
+		delete(c.Labels, k)
+	}
+	for _, k := range annotationKeys {
+		delete(c.Annotations, k)
+	}
+	return nil
+}
+
+// Config configures one kmockgpu-agent node runtime instance.
+type Config struct {
+	NodeName              string
+	RunRoot               string // e.g., /run/kmockgpu
+	StateRoot             string // e.g., /var/lib/kmockgpu/state
+	DevicePluginDir       string // e.g., /var/lib/kubelet/device-plugins
+	KubeletSockPath       string // e.g., /var/lib/kubelet/device-plugins/kubelet.sock
+	NFDFeatureDir         string // optional NFD feature.d directory cleaned on uninstall
+	CDISpecDir            string // optional CDI spec directory cleaned on uninstall
+	Profile               *v1alpha1.MockNodeProfile
+	ObservedExternal      []ownership.ObservedExternalPlugin
+	Registrar             l1.KubeletRegistrar
+	RequireClusterClients bool // When true (cluster mode), nil Registrar/MetadataClient fail closed (P0-01, P0-03)
+	ClusterStore          ledger.ClusterStore
+	MetadataClient        NodeMetadataClient
+	NodeProbe             inject.NodeProbe
+	VendorRegistry        *vendors.Registry
+	SimLogDir             string // optional simulated fault log directory (defaults to <RunRoot>/logs)
+	HostKmsgPath          string // optional host kmsg path (ONLY used if kernelLog.mode=host && hostWriteAuthorized=true)
+	MokkaDriverRoot       string // optional NVIDIA L2 staged Mokka driver root (defaults to <StateRoot>/mokka/driver)
+	MokkaSharingRoute     mokka.SharingRoute
+	ManagementWhitelist   []security.ManagementWhitelistRule
+	SnapshotTTL           time.Duration
+}
+
+// NodeAgent integrates Profile validation, Doctor capability checks, OwnershipPlan validation,
+// Inventory + persistent UIDs, WAL Ledger, Fault Engine, Scoped UDS, Lifecycle-Aware DP,
+// Unified L1 Exporter, and Per-Surface Reconciler into one runnable Phase 1A node runtime.
+type NodeAgent struct {
+	mu               sync.Mutex
+	cfg              Config
+	registry         *vendors.Registry
+	idStore          *model.InventoryIDStore
+	wal              *ledger.WAL
+	uds              *state.ScopedServer
+	dpManager        *l1.DevicePluginManager
+	exporter         *l1.UnifiedExporter
+	reconciler       *Reconciler
+	faultEngine      *fault.Engine
+	faultLogSink     *fault.LogSink
+	overridesStore   *state.OverridesStore
+	hamiCodecs       map[string]vendors.HAMiCodec     // groupName -> HAMiCodec
+	txCoordsByRes    map[string]*ledger.TxCoordinator // resourceName -> shared TxCoordinator (P0-04, P0-11)
+	pendingTickets   map[string]*AllocationTicket     // ticketID -> pending two-stage kubelet allocation (P0-02)
+	ticketSeq        uint64
+	mokkaStaged      *mokka.StagedNodeSurface
+	nriEngine        *inject.NRIEngine
+	doctorReport     inject.DoctorReport
+	inventories      map[string]model.Inventory
+	allocSets        map[string]*model.AllocationSet // setUID -> AllocationSet
+	allocByContainer map[string]string               // podUID|containerName -> setUID
+	revision         uint64
+	managedLabels    []string
+	managedAnnos     []string
+}
+
+// NewNodeAgent performs fail-closed startup validation (Profile -> Doctor -> OwnershipPlan -> Inventory -> WAL)
+// and wires all Phase 1A planes without publishing capacity until Start() is called.
+func NewNodeAgent(cfg Config) (*NodeAgent, error) {
+	if cfg.NodeName == "" {
+		return nil, errors.New("nodeName must not be empty")
+	}
+	if cfg.Profile == nil {
+		return nil, errors.New("profile must not be nil")
+	}
+	if err := cfg.Profile.Validate(); err != nil {
+		return nil, fmt.Errorf("profile validation failed: %w", err)
+	}
+
+	// 1. Node capability probe & L2 fidelity gate (E14).
+	probe := cfg.NodeProbe
+	if probe == nil {
+		probe = inject.OSNodeProbe{}
+	}
+	docReport := inject.RunDoctor(probe)
+	if err := inject.ValidateProfileAgainstCapabilities(cfg.Profile, docReport); err != nil {
+		return nil, fmt.Errorf("capability check failed: %w", err)
+	}
+
+	// 2. OwnershipPlan fail-closed conflict validation (E02 / E16).
+	if err := ownership.ValidateNodeOwnership(cfg.Profile.OwnershipConfigs(cfg.NodeName), cfg.ObservedExternal, nil); err != nil {
+		return nil, fmt.Errorf("ownership conflict detected: %w", err)
+	}
+
+	// 3. Open durable InventoryIDStore & WAL Ledger.
+	idStore, err := model.OpenInventoryIDStore(filepath.Join(cfg.StateRoot, "inventory-ids.json"))
+	if err != nil {
+		return nil, fmt.Errorf("open inventory id store: %w", err)
+	}
+	wal, replay, err := ledger.OpenWAL(filepath.Join(cfg.StateRoot, "ledger.wal"))
+	if err != nil {
+		return nil, fmt.Errorf("open ledger wal: %w", err)
+	}
+
+	// 4. Build hardware inventory via capability-split Vendor plugins.
+	reg := cfg.VendorRegistry
+	if reg == nil {
+		reg = defaults.NewDefaultRegistry()
+	}
+	inventories := make(map[string]model.Inventory, len(cfg.Profile.Spec.AcceleratorGroups))
+	var faultInit []model.DeviceCapacity
+	nodeMeta := model.NodeMeta{NodeName: cfg.NodeName}
+	for _, g := range cfg.Profile.Spec.AcceleratorGroups {
+		vp, ok := reg.Get(g.Vendor)
+		if !ok {
+			_ = wal.Close()
+			return nil, fmt.Errorf("vendor plugin %q not registered", g.Vendor)
+		}
+		inv, err := vp.BuildInventory(nodeMeta, g, idStore)
+		if err != nil {
+			_ = wal.Close()
+			return nil, fmt.Errorf("build inventory for group %q: %w", g.Name, err)
+		}
+		inventories[g.Name] = inv
+		for _, d := range inv.Devices {
+			faultInit = append(faultInit, model.DeviceCapacity{
+				DeviceUID:              d.Identity.UID,
+				Healthy:                d.Healthy,
+				BusPresent:             d.BusPresent,
+				PhysicalMemoryBytes:    d.PhysicalMemoryBytes,
+				SchedulableMemoryBytes: d.AllocatableMemBytes,
+				PhysicalComputeBP:      d.ComputeBasisPoints,
+				SchedulableComputeBP:   d.ComputeBasisPoints,
+			})
+		}
+	}
+
+	// 5. Initialize Scoped UDS Server & Fault Engine.
+	uds, err := state.NewScopedServer(cfg.RunRoot, cfg.StateRoot, cfg.SnapshotTTL)
+	if err != nil {
+		_ = wal.Close()
+		return nil, fmt.Errorf("start scoped uds server: %w", err)
+	}
+	faultEng := fault.NewEngine(uds.AgentEpoch(), 1000, faultInit)
+
+	simLogDir := cfg.SimLogDir
+	if simLogDir == "" {
+		simLogDir = filepath.Join(cfg.RunRoot, "logs")
+	}
+	logSink, err := fault.NewLogSink(fault.LogSinkConfig{
+		NodeName:            cfg.NodeName,
+		Mode:                cfg.Profile.Spec.KernelLog.Mode,
+		HostWriteAuthorized: cfg.Profile.Spec.KernelLog.HostWriteAuthorized,
+		SimulatedLogDir:     simLogDir,
+		HostKmsgPath:        cfg.HostKmsgPath,
+	})
+	if err != nil {
+		uds.Shutdown()
+		_ = wal.Close()
+		return nil, fmt.Errorf("init fault log sink: %w", err)
+	}
+	ovStore, err := state.NewOverridesStore(filepath.Join(cfg.StateRoot, "overrides.yaml"))
+	if err != nil {
+		uds.Shutdown()
+		_ = wal.Close()
+		return nil, fmt.Errorf("init overrides store: %w", err)
+	}
+
+	// 6. Initialize Unified L1 Exporter wired to all vendor MetricsProviders.
+	var metricsProviders []model.MetricsProvider
+	for _, v := range reg.All() {
+		if mp, ok := v.(model.MetricsProvider); ok {
+			metricsProviders = append(metricsProviders, mp)
+		}
+	}
+	exporter := l1.NewUnifiedExporter(metricsProviders...)
+
+	a := &NodeAgent{
+		cfg:              cfg,
+		registry:         reg,
+		idStore:          idStore,
+		wal:              wal,
+		uds:              uds,
+		exporter:         exporter,
+		faultEngine:      faultEng,
+		faultLogSink:     logSink,
+		overridesStore:   ovStore,
+		hamiCodecs:       make(map[string]vendors.HAMiCodec),
+		txCoordsByRes:    make(map[string]*ledger.TxCoordinator),
+		pendingTickets:   make(map[string]*AllocationTicket),
+		doctorReport:     docReport,
+		inventories:      inventories,
+		allocSets:        make(map[string]*model.AllocationSet),
+		allocByContainer: make(map[string]string),
+	}
+
+	// Replay active AllocationSets from WAL AND restore exact FaultEngine quotas on restart (P0-09, E06)!
+	for _, rec := range replay {
+		if rec.AllocationSet == nil {
+			continue
+		}
+		switch rec.Type {
+		case ledger.WALCommitted:
+			cp := *rec.AllocationSet
+			cp.Entries = append([]model.AllocationEntry(nil), rec.AllocationSet.Entries...)
+			a.allocSets[cp.UID] = &cp
+			a.allocByContainer[containerAllocKey(cp.PodUID, cp.ContainerName)] = cp.UID
+		case ledger.WALRevoked, ledger.WALReleased, ledger.WALRolledBack:
+			delete(a.allocSets, rec.AllocationSet.UID)
+			delete(a.allocByContainer, containerAllocKey(rec.AllocationSet.PodUID, rec.AllocationSet.ContainerName))
+		}
+	}
+	for _, s := range a.allocSets {
+		for _, e := range s.Entries {
+			if rerr := a.faultEngine.RestoreAllocation(e.DeviceUID, e.MemoryBytes, e.ComputeBasisPoints); rerr != nil {
+				uds.Shutdown()
+				_ = wal.Close()
+				return nil, fmt.Errorf("restore WAL quota for set %q device %q: %w", s.UID, e.DeviceUID, rerr)
+			}
+		}
+	}
+
+	// Verify active allocation ownership protection when reloading Profile (P1-02).
+	if len(a.allocSets) > 0 {
+		activeStates := a.activeOwnershipStatesLocked()
+		if err := ownership.ValidateNodeOwnership(cfg.Profile.OwnershipConfigs(cfg.NodeName), cfg.ObservedExternal, activeStates); err != nil {
+			uds.Shutdown()
+			_ = wal.Close()
+			return nil, fmt.Errorf("ownership validation with active allocations failed: %w", err)
+		}
+	}
+
+	// 7. Initialize Lifecycle-Aware Device Plugin Manager wired to per-container AllocationSet handler (E09).
+	dpMgr, err := l1.NewDevicePluginManager(cfg.DevicePluginDir, cfg.KubeletSockPath, cfg.Registrar, a.handleContainerAllocate)
+	if err != nil {
+		uds.Shutdown()
+		_ = wal.Close()
+		return nil, fmt.Errorf("init device plugin manager: %w", err)
+	}
+	dpMgr.SetRequireRegistrar(cfg.RequireClusterClients)
+	a.dpManager = dpMgr
+
+	// 8. Wire Per-Surface Reconciler (Stage 1: uds [+ optional mokka_l2_hardware] -> Stage 2: device_plugin, node_metadata, exporter).
+	surfaces := []SurfaceApplier{
+		&udsSurface{agent: a},
+	}
+	hasNVIDIAL2 := false
+	for _, g := range cfg.Profile.Spec.AcceleratorGroups {
+		if g.Vendor == model.VendorNVIDIA && g.Fidelity == ownership.FidelityL2 && g.OwnershipPlan.HardwareSurfaces == ownership.PublisherKmockGPU {
+			hasNVIDIAL2 = true
+			break
+		}
+	}
+	if hasNVIDIAL2 {
+		driverRoot := cfg.MokkaDriverRoot
+		if driverRoot == "" {
+			driverRoot = filepath.Join(cfg.StateRoot, "mokka", "driver")
+		}
+		surfaces = append(surfaces, &mokkaL2Surface{
+			agent:      a,
+			driverRoot: driverRoot,
+			cdiDir:     cfg.CDISpecDir,
+			enableCDI:  docReport.RecommendedL2Mode == "raw/cdi",
+		})
+	}
+	surfaces = append(surfaces,
+		&dpSurface{agent: a},
+		&metadataSurface{agent: a},
+		&exporterSurface{agent: a},
+	)
+	a.reconciler = NewReconciler(surfaces...)
+
+	return a, nil
+}
+
+// Start performs the initial Per-Surface Reconcile publishing revision 1.
+func (a *NodeAgent) Start(ctx context.Context) error {
+	return a.Publish(ctx)
+}
+
+// Publish snapshots the current Inventory + Allocations + Faults into a new ImmutableView
+// and drives the Per-Surface Reconciler.
+func (a *NodeAgent) Publish(ctx context.Context) error {
+	a.mu.Lock()
+	a.revision++
+	view := a.buildImmutableViewLocked()
+	a.mu.Unlock()
+	return a.reconciler.Reconcile(ctx, view)
+}
+
+// DoctorReport returns the node's probed capability report.
+func (a *NodeAgent) DoctorReport() inject.DoctorReport { return a.doctorReport }
+
+// DevicePluginManager exposes the Lifecycle-Aware DP manager (for ListAndWatch, Allocate, kubelet restart checks).
+func (a *NodeAgent) DevicePluginManager() *l1.DevicePluginManager { return a.dpManager }
+
+// Exporter exposes the Unified L1 Prometheus Exporter.
+func (a *NodeAgent) Exporter() *l1.UnifiedExporter { return a.exporter }
+
+// Reconciler exposes the Per-Surface Revision board.
+func (a *NodeAgent) Reconciler() *Reconciler { return a.reconciler }
+
+// FaultEngine exposes the Fault Engine.
+func (a *NodeAgent) FaultEngine() *fault.Engine { return a.faultEngine }
+
+// UDSServer exposes the Scoped Local State Server.
+func (a *NodeAgent) UDSServer() *state.ScopedServer { return a.uds }
+
+// CurrentView returns a read-only copy of the current ImmutableView.
+func (a *NodeAgent) CurrentView() model.ImmutableView {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.buildImmutableViewLocked()
+}
+
+// AllocationTicket represents a single-use unconfirmed kubelet Allocate() reservation
+// created when real kubelet calls Allocate() without PodUID/ContainerName (P0-02).
+// Once Pod Informer / PodResources confirms the container, BindAllocationTicket promotes it to an AllocationSet.
+type AllocationTicket struct {
+	TicketID     string
+	ResourceName string
+	DeviceIDs    []string
+	CreatedAt    time.Time
+}
+
+// handleContainerAllocate is the single unified Allocate() entry point for BOTH:
+//  1. HAMi multi-resource transactions (routed directly through registered TxCoordinator sharing a.wal, P0-04 & P0-11)
+//  2. Real kubelet non-HAMi whole-card requests without PodUID (mints a single-use AllocationTicket, P0-02)
+//  3. Resolved whole-card per-(PodUID, ContainerName) requests with atomic all-or-nothing FaultEngine reservation (P0-10)
+func (a *NodeAgent) handleContainerAllocate(ctx context.Context, req l1.RawAllocateRequest) (l1.ContainerAllocateResponse, error) {
+	// Route 1: Resource belongs to a registered HAMi TxCoordinator (primary OR secondary resource! P0-04, P0-11).
+	a.mu.Lock()
+	coord := a.txCoordsByRes[req.ResourceName]
+	a.mu.Unlock()
+	if coord != nil {
+		resp, err := coord.Allocate(ctx, ledger.AllocateCall{
+			PodUID:        req.PodUID,
+			Namespace:     req.Namespace,
+			PodName:       req.PodName,
+			ContainerName: req.ContainerName,
+			ResourceName:  req.ResourceName,
+			DeviceIDs:     req.DeviceIDs,
+		})
+		if err != nil {
+			return l1.ContainerAllocateResponse{}, err
+		}
+		// Secondary resources return non-conflicting empty mounts without duplicating quota deduction!
+		if !resp.IsPrimary {
+			return l1.ContainerAllocateResponse{
+				AllocationSetUID: resp.AllocationSetUID,
+			}, nil
+		}
+		// Primary commit: sync committed AllocationSet into NodeAgent's authoritative Ledger, FaultEngine & UDS!
+		for _, s := range coord.ActiveAllocationSets() {
+			if s.UID == resp.AllocationSetUID {
+				allocDir, cerr := a.CommitHAMiAllocationSet(ctx, s)
+				if cerr != nil {
+					return l1.ContainerAllocateResponse{}, cerr
+				}
+				return l1.ContainerAllocateResponse{
+					AllocationSetUID: s.UID,
+					Envs:             resp.Env,
+					Mounts:           map[string]string{"/run/kmockgpu/allocation": allocDir},
+				}, nil
+			}
+		}
+		return l1.ContainerAllocateResponse{
+			AllocationSetUID: resp.AllocationSetUID,
+			Envs:             resp.Env,
+		}, nil
+	}
+
+	// Route 2: Real kubelet v1beta1 AllocateRequest does NOT carry PodUID/ContainerName (P0-02).
+	// Mint a single-use AllocationTicket reserving the requested devices until authoritative PodUID binding!
+	if req.PodUID == "" || req.ContainerName == "" {
+		return a.mintAllocationTicket(req)
+	}
+
+	// Route 3: Resolved whole-card allocation with atomic all-or-nothing batch reservation (P0-10).
+	a.mu.Lock()
+
+	ckey := containerAllocKey(req.PodUID, req.ContainerName)
+	setUID := model.ComputeAllocationSetUID(req.PodUID, req.ContainerName, 1)
+	set, exists := a.allocSets[setUID]
+	var workingSet model.AllocationSet
+	if exists {
+		workingSet = *set
+		workingSet.Entries = append([]model.AllocationEntry(nil), set.Entries...)
+	} else {
+		workingSet = model.AllocationSet{
+			UID:           setUID,
+			NodeName:      a.cfg.NodeName,
+			PodUID:        req.PodUID,
+			Namespace:     req.Namespace,
+			PodName:       req.PodName,
+			ContainerName: req.ContainerName,
+			Generation:    1,
+			TxKey:         model.ComputeTxKey(req.PodUID, req.ContainerName, req.ResourceName),
+			Phase:         model.AllocationPhaseBound,
+			Revision:      a.revision,
+		}
+	}
+
+	// Pre-validate ALL devices and assemble an atomic FaultEngine batch BEFORE mutating any state (P0-10)!
+	var (
+		batch        []fault.AllocationItem
+		newEntries   []model.AllocationEntry
+		visibleUUIDs []string
+	)
+	for _, devID := range req.DeviceIDs {
+		if a.entryAlreadyPresent(&workingSet, req.ResourceName, devID) {
+			visibleUUIDs = append(visibleUUIDs, devID)
+			continue
+		}
+		devSpec, ok := a.findDeviceLocked(devID)
+		if !ok {
+			a.mu.Unlock()
+			return l1.ContainerAllocateResponse{}, fmt.Errorf("requested device %q not found in node inventory", devID)
+		}
+		batch = append(batch, fault.AllocationItem{
+			DeviceUID: devSpec.Identity.UID,
+			MemBytes:  devSpec.AllocatableMemBytes,
+			ComputeBP: devSpec.ComputeBasisPoints,
+		})
+		newEntries = append(newEntries, model.AllocationEntry{
+			Vendor:             devSpec.Identity.Vendor,
+			ResourceName:       req.ResourceName,
+			DeviceUID:          devSpec.Identity.UID,
+			VendorUUID:         devSpec.Identity.VendorUUID,
+			MemoryBytes:        devSpec.AllocatableMemBytes,
+			ComputeBasisPoints: devSpec.ComputeBasisPoints,
+			Source:             model.AllocationSourceDevicePlugin,
+		})
+		visibleUUIDs = append(visibleUUIDs, devSpec.Identity.VendorUUID)
+	}
+
+	if len(batch) > 0 {
+		if err := a.faultEngine.RecordAllocationBatch(batch); err != nil {
+			a.mu.Unlock()
+			return l1.ContainerAllocateResponse{}, err
+		}
+	}
+	workingSet.Entries = append(workingSet.Entries, newEntries...)
+
+	// Persist to WAL BEFORE exposing via UDS; roll back FaultEngine batch on WAL/UDS failure (P0-10)!
+	if _, err := a.wal.Append(ledger.WALRecord{
+		Type:          ledger.WALCommitted,
+		TxKey:         workingSet.TxKey,
+		AllocationSet: &workingSet,
+		NodeName:      a.cfg.NodeName,
+		PodUID:        req.PodUID,
+	}); err != nil {
+		for _, item := range batch {
+			_ = a.faultEngine.ReleaseAllocation(item.DeviceUID, item.MemBytes, item.ComputeBP)
+		}
+		a.mu.Unlock()
+		return l1.ContainerAllocateResponse{}, fmt.Errorf("persist allocation set to wal: %w", err)
+	}
+
+	if err := a.uds.StartAllocationSurface(&workingSet); err != nil {
+		for _, item := range batch {
+			_ = a.faultEngine.ReleaseAllocation(item.DeviceUID, item.MemBytes, item.ComputeBP)
+		}
+		a.mu.Unlock()
+		return l1.ContainerAllocateResponse{}, fmt.Errorf("start container allocation UDS: %w", err)
+	}
+
+	a.allocSets[workingSet.UID] = &workingSet
+	a.allocByContainer[ckey] = workingSet.UID
+	allocDir := a.uds.AllocationDir(workingSet.UID)
+	a.mu.Unlock()
+
+	// Refresh Exporter & view immediately so metrics never serve stale allocation usage (P2-02).
+	a.exporter.UpdateView(a.CurrentView())
+
+	return l1.ContainerAllocateResponse{
+		AllocationSetUID: workingSet.UID,
+		Envs: map[string]string{
+			"KMOCKGPU_ALLOCATION_SET":  workingSet.UID,
+			"KMOCKGPU_VISIBLE_DEVICES": fmt.Sprintf("%v", visibleUUIDs),
+		},
+		Mounts: map[string]string{
+			"/run/kmockgpu/allocation": allocDir,
+		},
+	}, nil
+}
+
+func (a *NodeAgent) mintAllocationTicket(req l1.RawAllocateRequest) (l1.ContainerAllocateResponse, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	var batch []fault.AllocationItem
+	for _, devID := range req.DeviceIDs {
+		devSpec, ok := a.findDeviceLocked(devID)
+		if !ok {
+			return l1.ContainerAllocateResponse{}, fmt.Errorf("ticket allocation: device %q not found", devID)
+		}
+		batch = append(batch, fault.AllocationItem{
+			DeviceUID: devSpec.Identity.UID,
+			MemBytes:  devSpec.AllocatableMemBytes,
+			ComputeBP: devSpec.ComputeBasisPoints,
+		})
+	}
+	if err := a.faultEngine.RecordAllocationBatch(batch); err != nil {
+		return l1.ContainerAllocateResponse{}, err
+	}
+
+	a.ticketSeq++
+	tid := fmt.Sprintf("tkt-%d-%d", a.uds.AgentEpoch(), a.ticketSeq)
+	a.pendingTickets[tid] = &AllocationTicket{
+		TicketID:     tid,
+		ResourceName: req.ResourceName,
+		DeviceIDs:    append([]string(nil), req.DeviceIDs...),
+		CreatedAt:    time.Now().UTC(),
+	}
+	return l1.ContainerAllocateResponse{
+		TicketID: tid,
+		Envs: map[string]string{
+			"KMOCKGPU_ALLOCATION_TICKET": tid,
+		},
+	}, nil
+}
+
+// BindAllocationTicket binds a previously minted two-stage kubelet AllocationTicket to an authoritative
+// (PodUID, ContainerName) once Pod Informer / PodResources confirms container identity (P0-02).
+func (a *NodeAgent) BindAllocationTicket(ctx context.Context, ticketID, podUID, namespace, podName, containerName string) (l1.ContainerAllocateResponse, error) {
+	a.mu.Lock()
+	tkt, ok := a.pendingTickets[ticketID]
+	if !ok {
+		a.mu.Unlock()
+		return l1.ContainerAllocateResponse{}, fmt.Errorf("allocation ticket %q not found or already consumed", ticketID)
+	}
+	delete(a.pendingTickets, ticketID)
+	for _, devID := range tkt.DeviceIDs {
+		if devSpec, found := a.findDeviceLocked(devID); found {
+			_ = a.faultEngine.ReleaseAllocation(devSpec.Identity.UID, devSpec.AllocatableMemBytes, devSpec.ComputeBasisPoints)
+		}
+	}
+	a.mu.Unlock()
+
+	return a.handleContainerAllocate(ctx, l1.RawAllocateRequest{
+		ResourceName:  tkt.ResourceName,
+		DeviceIDs:     tkt.DeviceIDs,
+		PodUID:        podUID,
+		Namespace:     namespace,
+		PodName:       podName,
+		ContainerName: containerName,
+	})
+}
+
+// ReleasePod durably revokes all AllocationSets owned by podUID (P0-10):
+//  1. Persist WALRevoked AND revoke UDS surface FIRST (failing closed on persistence error!)
+//  2. ONLY release FaultEngine quota and memory maps AFTER revocation is durable!
+//  3. Refresh Exporter view immediately (P2-02).
+func (a *NodeAgent) ReleasePod(podUID string) error {
+	a.mu.Lock()
+	var toRelease []*model.AllocationSet
+	for _, s := range a.allocSets {
+		if s.PodUID == podUID {
+			cp := *s
+			cp.Entries = append([]model.AllocationEntry(nil), s.Entries...)
+			toRelease = append(toRelease, &cp)
+		}
+	}
+	a.mu.Unlock()
+
+	var errs []error
+	for _, s := range toRelease {
+		s.Phase = model.AllocationPhaseRevoked
+		if _, err := a.wal.Append(ledger.WALRecord{
+			Type:          ledger.WALRevoked,
+			TxKey:         s.TxKey,
+			AllocationSet: s,
+			NodeName:      a.cfg.NodeName,
+			PodUID:        s.PodUID,
+		}); err != nil {
+			errs = append(errs, fmt.Errorf("persist revoke WAL for %s: %w", s.UID, err))
+			continue
+		}
+		if err := a.uds.RevokeAllocationSet(s.UID); err != nil {
+			errs = append(errs, fmt.Errorf("revoke UDS for %s: %w", s.UID, err))
+			continue
+		}
+		a.mu.Lock()
+		for _, e := range s.Entries {
+			_ = a.faultEngine.ReleaseAllocation(e.DeviceUID, e.MemoryBytes, e.ComputeBasisPoints)
+		}
+		delete(a.allocSets, s.UID)
+		delete(a.allocByContainer, containerAllocKey(s.PodUID, s.ContainerName))
+		a.mu.Unlock()
+	}
+
+	a.exporter.UpdateView(a.CurrentView())
+	return errors.Join(errs...)
+}
+
+func (a *NodeAgent) activeOwnershipStatesLocked() map[string]ownership.ActiveAllocationState {
+	countsByGroup := make(map[string]int)
+	for _, s := range a.allocSets {
+		seenGroup := make(map[string]bool)
+		for _, e := range s.Entries {
+			if dev, ok := a.findDeviceLocked(e.DeviceUID); ok && !seenGroup[dev.Identity.GroupName] {
+				seenGroup[dev.Identity.GroupName] = true
+				countsByGroup[dev.Identity.GroupName]++
+			}
+		}
+	}
+	out := make(map[string]ownership.ActiveAllocationState, len(countsByGroup))
+	for _, g := range a.cfg.Profile.Spec.AcceleratorGroups {
+		if cnt := countsByGroup[g.Name]; cnt > 0 {
+			out[g.Name] = ownership.ActiveAllocationState{
+				GroupName:       g.Name,
+				ActiveSetCount:  cnt,
+				CurrentPlan:     g.OwnershipPlan,
+				CurrentFidelity: g.Fidelity,
+			}
+		}
+	}
+	return out
+}
+
+// Uninstall gracefully executes Revoke -> Discard with bounded timeout, removing sockets,
+// NFD feature files, CDI specs, and ONLY kmockgpu-managed Node labels/annotations (E17).
+func (a *NodeAgent) Uninstall(ctx context.Context) (warnings []string, err error) {
+	a.mu.Lock()
+	activeCount := len(a.allocSets)
+	a.mu.Unlock()
+
+	warnings, err = a.reconciler.Uninstall(ctx, activeCount)
+	if cerr := a.wal.Close(); cerr != nil && err == nil {
+		err = cerr
+	}
+	return warnings, err
+}
+
+func (a *NodeAgent) entryAlreadyPresent(set *model.AllocationSet, resName, devID string) bool {
+	for _, e := range set.Entries {
+		if e.ResourceName == resName && (e.DeviceUID == devID || e.VendorUUID == devID) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *NodeAgent) findDeviceLocked(devID string) (model.DeviceSpec, bool) {
+	for _, inv := range a.inventories {
+		for _, d := range inv.Devices {
+			if d.Identity.UID == devID || d.Identity.VendorUUID == devID {
+				return d, true
+			}
+		}
+	}
+	return model.DeviceSpec{}, false
+}
+
+func (a *NodeAgent) buildImmutableViewLocked() model.ImmutableView {
+	groups := make(map[string]model.Inventory, len(a.inventories))
+	byUID := make(map[string]model.DeviceSpec)
+	summaries := make(map[string]model.CapacitySummary, len(a.inventories))
+
+	// Compute live allocated quotas per DeviceUID from active AllocationSets.
+	allocMemByDev := make(map[string]uint64)
+	allocBPByDev := make(map[string]int64)
+	allocSetsCopy := make(map[string]*model.AllocationSet, len(a.allocSets))
+	for uid, s := range a.allocSets {
+		cp := *s
+		cp.Entries = append([]model.AllocationEntry(nil), s.Entries...)
+		allocSetsCopy[uid] = &cp
+		for _, e := range s.Entries {
+			allocMemByDev[e.DeviceUID] += e.MemoryBytes
+			allocBPByDev[e.DeviceUID] += e.ComputeBasisPoints
+		}
+	}
+
+	// Load active non-expired runtime telemetry overrides (§4.4 precedence: Explicit Override > Synthetic Telemetry).
+	var overrides map[string]state.DeviceTelemetryOverride
+	if a.overridesStore != nil {
+		if ovDoc, err := a.overridesStore.Load(time.Now().UTC()); err == nil {
+			overrides = ovDoc.Devices
+		}
+	}
+
+	for gName, inv := range a.inventories {
+		devsCopy := make([]model.DeviceSpec, len(inv.Devices))
+		caps := make([]model.DeviceCapacity, len(inv.Devices))
+		for i, d := range inv.Devices {
+			// Sync authoritative health & bus presence from FaultEngine.
+			if fd, ok := a.faultEngine.DeviceState(d.Identity.UID); ok {
+				d.Healthy = fd.Healthy
+				d.BusPresent = fd.BusPresent
+			}
+			// Synthetic telemetry from Allocation Ledger.
+			d.AllocatedMemoryBytes = allocMemByDev[d.Identity.UID]
+			d.AllocatedComputeBP = allocBPByDev[d.Identity.UID]
+			// Explicit Runtime Overrides ALWAYS win over Synthetic Telemetry (§4.4).
+			if ov, ok := overrides[d.Identity.UID]; ok {
+				if ov.TemperatureMilliC != nil {
+					d.TemperatureMilliC = *ov.TemperatureMilliC
+				}
+				if ov.PowerUsageMilliWatts != nil {
+					d.PowerUsageMilliWatts = *ov.PowerUsageMilliWatts
+				}
+				if ov.MemoryUsedBytes != nil {
+					d.AllocatedMemoryBytes = *ov.MemoryUsedBytes
+				}
+				if ov.ComputeUtilBP != nil {
+					d.AllocatedComputeBP = *ov.ComputeUtilBP
+				}
+			}
+			devsCopy[i] = d
+			byUID[d.Identity.UID] = d
+			caps[i] = model.DeviceCapacity{
+				DeviceUID:              d.Identity.UID,
+				Healthy:                d.Healthy,
+				BusPresent:             d.BusPresent,
+				PhysicalMemoryBytes:    d.PhysicalMemoryBytes,
+				SchedulableMemoryBytes: d.AllocatableMemBytes,
+				PhysicalComputeBP:      d.ComputeBasisPoints,
+				SchedulableComputeBP:   d.ComputeBasisPoints,
+				AllocatedMemoryBytes:   allocMemByDev[d.Identity.UID],
+				AllocatedComputeBP:     allocBPByDev[d.Identity.UID],
+			}
+		}
+		groups[gName] = model.Inventory{GroupName: gName, Vendor: inv.Vendor, Devices: devsCopy}
+		summaries[gName] = model.SummarizeCapacity(caps)
+	}
+
+	return model.ImmutableView{
+		NodeName:       a.cfg.NodeName,
+		AgentEpoch:     a.uds.AgentEpoch(),
+		Revision:       a.revision,
+		GeneratedAt:    time.Now().UTC(),
+		Groups:         groups,
+		DevicesByUID:   byUID,
+		AllocationSets: allocSetsCopy,
+		Summaries:      summaries,
+	}
+}
+
+func containerAllocKey(podUID, containerName string) string {
+	return podUID + "|" + containerName
+}
+
+// --- Per-Surface Appliers ---
+
+type udsSurface struct{ agent *NodeAgent }
+
+func (u *udsSurface) Name() string        { return "uds" }
+func (u *udsSurface) Stage() SurfaceStage { return StagePrereq }
+func (u *udsSurface) Apply(_ context.Context, view model.ImmutableView) error {
+	var allDevs []model.AllocationEntry
+	for _, d := range view.DevicesByUID {
+		allDevs = append(allDevs, model.AllocationEntry{
+			Vendor:             d.Identity.Vendor,
+			DeviceUID:          d.Identity.UID,
+			VendorUUID:         d.Identity.VendorUUID,
+			MemoryBytes:        d.AllocatableMemBytes,
+			ComputeBasisPoints: d.ComputeBasisPoints,
+		})
+	}
+	sort.Slice(allDevs, func(i, j int) bool { return allDevs[i].DeviceUID < allDevs[j].DeviceUID })
+	if err := u.agent.uds.StartManagementSurface(view.Revision, allDevs); err != nil {
+		return err
+	}
+	healthMap := make(map[string]state.DeviceHealthSnapshot, len(view.DevicesByUID))
+	for uid, d := range view.DevicesByUID {
+		healthMap[uid] = state.DeviceHealthSnapshot{
+			Healthy:              d.Healthy,
+			BusPresent:           d.BusPresent,
+			TemperatureMilliC:    d.TemperatureMilliC,
+			PowerUsageMilliWatts: d.PowerUsageMilliWatts,
+		}
+	}
+	for _, set := range view.AllocationSets {
+		if err := u.agent.uds.StartAllocationSurface(set); err != nil {
+			return err
+		}
+	}
+	u.agent.uds.RenewActiveSnapshots(healthMap)
+	return nil
+}
+func (u *udsSurface) Revoke(_ context.Context) error {
+	u.agent.uds.Shutdown()
+	_ = os.Remove(filepath.Join(u.agent.cfg.RunRoot, "management", "state.sock"))
+	_ = os.Remove(filepath.Join(u.agent.cfg.RunRoot, "management", "snapshot.json"))
+	return nil
+}
+
+type dpSurface struct{ agent *NodeAgent }
+
+func (d *dpSurface) Name() string        { return "device_plugin" }
+func (d *dpSurface) Stage() SurfaceStage { return StagePublish }
+func (d *dpSurface) Apply(ctx context.Context, view model.ImmutableView) error {
+	var specs []model.ResourceSpec
+	for _, v := range d.agent.registry.All() {
+		rp, ok := v.(model.ResourceProvider)
+		if !ok {
+			continue
+		}
+		resSpecs, err := rp.BuildResources(view)
+		if err != nil {
+			return err
+		}
+		specs = append(specs, resSpecs...)
+	}
+	return d.agent.dpManager.ReconcileResources(ctx, view.Revision, specs)
+}
+func (d *dpSurface) Revoke(_ context.Context) error {
+	d.agent.dpManager.RevokeAll()
+	return nil
+}
+
+type metadataSurface struct{ agent *NodeAgent }
+
+func (m *metadataSurface) Name() string        { return "node_metadata" }
+func (m *metadataSurface) Stage() SurfaceStage { return StagePublish }
+func (m *metadataSurface) Apply(ctx context.Context, view model.ImmutableView) error {
+	labels := map[string]string{
+		"kmockgpu.io/managed": "true",
+		"kmockgpu.io/profile": m.agent.cfg.Profile.Metadata.Name,
+	}
+	annos := map[string]string{
+		"kmockgpu.io/revision": fmt.Sprintf("%d", view.Revision),
+		"kmockgpu.io/epoch":    fmt.Sprintf("%d", view.AgentEpoch),
+	}
+	for _, g := range m.agent.cfg.Profile.Spec.AcceleratorGroups {
+		labels[fmt.Sprintf("kmockgpu.io/vendor.%s", g.Vendor)] = "true"
+	}
+
+	m.agent.mu.Lock()
+	m.agent.managedLabels = mapKeys(labels)
+	m.agent.managedAnnos = mapKeys(annos)
+	m.agent.mu.Unlock()
+
+	if m.agent.cfg.MetadataClient != nil {
+		if err := m.agent.cfg.MetadataClient.PatchManagedMetadata(ctx, view.NodeName, labels, annos); err != nil {
+			return err
+		}
+	}
+	if m.agent.cfg.NFDFeatureDir != "" {
+		if err := os.MkdirAll(m.agent.cfg.NFDFeatureDir, 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(m.agent.cfg.NFDFeatureDir, "kmockgpu-features"), []byte("kmockgpu.io/managed=true\n"), 0o644); err != nil {
+			return err
+		}
+	}
+	if m.agent.cfg.CDISpecDir != "" {
+		if err := os.MkdirAll(m.agent.cfg.CDISpecDir, 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(m.agent.cfg.CDISpecDir, "kmockgpu.json"), []byte("{}\n"), 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+func (m *metadataSurface) Revoke(ctx context.Context) error {
+	m.agent.mu.Lock()
+	lKeys := append([]string(nil), m.agent.managedLabels...)
+	aKeys := append([]string(nil), m.agent.managedAnnos...)
+	m.agent.mu.Unlock()
+
+	if m.agent.cfg.MetadataClient != nil {
+		if err := m.agent.cfg.MetadataClient.RemoveManagedMetadata(ctx, m.agent.cfg.NodeName, lKeys, aKeys); err != nil {
+			return err
+		}
+	}
+	if m.agent.cfg.NFDFeatureDir != "" {
+		_ = os.Remove(filepath.Join(m.agent.cfg.NFDFeatureDir, "kmockgpu-features"))
+	}
+	if m.agent.cfg.CDISpecDir != "" {
+		_ = os.Remove(filepath.Join(m.agent.cfg.CDISpecDir, "kmockgpu.json"))
+	}
+	return nil
+}
+
+type exporterSurface struct{ agent *NodeAgent }
+
+func (e *exporterSurface) Name() string        { return "exporter" }
+func (e *exporterSurface) Stage() SurfaceStage { return StagePublish }
+func (e *exporterSurface) Apply(_ context.Context, view model.ImmutableView) error {
+	e.agent.exporter.UpdateView(view)
+	return nil
+}
+func (e *exporterSurface) Revoke(_ context.Context) error { return nil }
+
+func mapKeys(m map[string]string) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}

@@ -1,0 +1,132 @@
+# kmockgpu Versioned Vendor Contract Evidence Index
+# Grades:
+#   A: Verified against real hardware capture + target native component regression test
+#   B: Verified against official vendor docs, SDK headers, or pinned upstream source code
+#   C: Community bindings or public references; requires Phase 0/Phase 2 verification on target version
+#   D: Architectural inference or unverified; FORBIDDEN in L2 delivery commitments until upgraded
+schemaVersion: kmockgpu.io/evidence-index/v1alpha1
+updatedAt: "2026-12-19"
+hamiBaselineVersion: "v2.11.1"
+
+vendors:
+  nvidia:
+    vendorID: "0x10de"
+    entries:
+      - id: "nv-pci-ids"
+        dimension: "pci_identity"
+        grade: "B"
+        skus: ["A100-SXM4-40GB (0x20b0)", "A100-80GB (0x20b2)", "H100-SXM (0x2330)", "L40S (0x26b9)", "GB300"]
+        targetComponent: "NVIDIA Mokka (k8s-test-infra@12eb12e)"
+        source: "k8s-test-infra/pkg/gpu/mocknvml/configs/"
+        verifiedAt: "2026-12-19"
+        goldenStatus: "pending_capture"
+        notes: "Real hardware golden capture planned in Phase 1/2 CI."
+      - id: "nv-mokka-isolation-gaps"
+        dimension: "l2_isolation_audit"
+        grade: "B"
+        skus: ["all"]
+        targetComponent: "NVIDIA Mokka (k8s-test-infra@12eb12e)"
+        source:
+          - "k8s-test-infra/pkg/gpu/mocknvml/engine/config.go:69-122 (DefaultConfig=8 GPUs fallback)"
+          - "k8s-test-infra/pkg/gpu/mocknvml/engine/config.go:1242-1250 (yamlDeviceCount returns 8 when num_devices==0 and devices==[])"
+          - "k8s-test-infra/pkg/gpu/mocknvml/engine/engine.go:820-858 (detectVisibleDevicesAt returns nil when 0 /dev/nvidiaN exist)"
+          - "k8s-test-infra/internal/nri/inject/adjust.go:199-239 & internal/agent/cri/spec.go:101-115 (rw config mount for nvidia-smi -r)"
+        verifiedAt: "2026-12-19"
+        remediation: "patches/mokka-12eb12e-fail-closed-isolation.patch + P0-T04/T05/T06"
+      - id: "nv-hami-vgpu"
+        dimension: "hami_protocol"
+        grade: "B"
+        skus: ["all"]
+        targetComponent: "HAMi v2.11.1 + HAMi-core"
+        source:
+          - "k8s-test-infra/docs/guides/hami.md (verified with HAMi v2.11.0 + HAMi-core)"
+          - "mock-device-plugin/internal/pkg/api/device/nvidia/device.go"
+        verifiedAt: "2026-12-19"
+        goldenStatus: "pending_capture"
+
+  ascend:
+    vendorID: "0x19e5"
+    entries:
+      - id: "ascend-hami-vnpu-protocol"
+        dimension: "hami_protocol"
+        grade: "B"
+        skus: ["Ascend910B4", "Ascend910B", "Ascend310P"]
+        targetComponent: "HAMi v2.11.1 (pkg/device/ascend)"
+        source:
+          - "mock-device-plugin/internal/pkg/api/device/ascend/device.go:32-170"
+          - "mock-device-plugin/internal/pkg/api/device/ascend/vnpu.go:21-61"
+          - "HAMi v2.11.1 release notes (memoryFactor quota fix #3339, hami-vnpu-core/template/enpu modes)"
+        verifiedAt: "2026-12-19"
+        goldenStatus: "pending_capture"
+        notes: "hami-vnpu-core soft mode uses fixed 100 core units per physical card; memoryFactor divides reported memory capacity and multiplies Pod requests."
+      - id: "ascend-pci-and-chardevs"
+        dimension: "hardware_surface"
+        grade: "C"
+        skus: ["Ascend910B (0xd802)", "Ascend910A (0xd801)", "Ascend310P (0xd500)"]
+        targetComponent: "Ascend HDK / CANN driver"
+        source: "Public Huawei Ascend MindCluster & CANN documentation"
+        verifiedAt: "2026-12-19"
+        pendingAcquisition: "Real node /dev/davinci* major:minor, lspci -vvnn, /usr/local/Ascend/driver/version.info"
+      - id: "ascend-dcmi-abi"
+        dimension: "c_abi_shim"
+        grade: "B"
+        skus: ["Ascend910B", "Ascend310P"]
+        targetComponent: "libdcmi.so + npu-exporter"
+        source: "MindCluster ascend-device-plugin & npu-exporter Go/cgo bindings"
+        verifiedAt: "2026-12-19"
+        pendingAcquisition: "Target CANN dcmi_interface_api.h + nm -D libdcmi.so + target npu-exporter image"
+      - id: "ascend-ecc-error-codes"
+        dimension: "fault_codes"
+        grade: "C"
+        skus: ["Ascend910B"]
+        targetComponent: "CANN / MindCluster Fault Matrix"
+        source: "0x80E01801 (memory double-bit ECC [C]); 0x80C98008 ([D] pending real hardware confirmation)"
+        verifiedAt: "2026-12-19"
+
+  metax:
+    vendorID: "0x9999"
+    entries:
+      - id: "metax-hami-protocol"
+        dimension: "hami_protocol"
+        grade: "B"
+        skus: ["C500"]
+        targetComponent: "HAMi v2.11.1 (metax gpu & sgpu)"
+        source: "mock-device-plugin/internal/pkg/api/device/metax/device.go + HAMi v2.11.1 upstream"
+        verifiedAt: "2026-12-19"
+        notes: "Whole-card (metax-tech.com/gpu) and sGPU (metax-tech.com/sgpu) MUST use separate codecs; QoS enum: BestEffort | FixedShare | BurstShare."
+      - id: "metax-pci-drm-surface"
+        dimension: "hardware_surface"
+        grade: "C"
+        skus: ["C500 (0x4001/0x4000)"]
+        targetComponent: "MetaX MXDriver / MACA"
+        source: "Public MetaX k8s device-plugin references"
+        verifiedAt: "2026-12-19"
+        pendingAcquisition: "Real node lspci -vvnn, /dev/mxcd & /dev/dri/renderD* major:minor, lsmod"
+      - id: "metax-mxsml-abi"
+        dimension: "c_abi_shim"
+        grade: "D"
+        skus: ["C500"]
+        targetComponent: "libmxsml.so + metax-exporter"
+        source: "Inference from public symbol names (mxSmlInit, mxSmlGetDeviceCount)"
+        verifiedAt: "2026-12-19"
+        pendingAcquisition: "Official mxsml.h, nm -D libmxsml.so, target metax-exporter image (HARD GATE before Phase 2 L2)"
+
+  kunlunxin:
+    vendorID: "0x1d22"
+    entries:
+      - id: "kunlun-hami-protocol"
+        dimension: "hami_protocol"
+        grade: "B"
+        skus: ["R200", "R300", "P800"]
+        targetComponent: "HAMi v2.11.1 (kunlun xpu & vxpu)"
+        source: "mock-device-plugin/internal/pkg/api/device/kunlun/device.go + HAMi v2.11.1 upstream"
+        verifiedAt: "2026-12-19"
+        notes: "Whole-card (kunlunxin.com/xpu or baidu.com/xpu) and vXPU (kunlunxin.com/vxpu) split; NEVER conflate SR-IOV VF, vXPU, and HAMi logical slices."
+      - id: "kunlun-hardware-and-xpuml-abi"
+        dimension: "c_abi_shim"
+        grade: "D"
+        skus: ["K200", "R200", "R300", "P800"]
+        targetComponent: "libxpuml.so + xpu-exporter"
+        source: "Community go-xpuml references; PCI IDs 0x3684/0x3685 apply only to specific models [C]"
+        verifiedAt: "2026-12-19"
+        pendingAcquisition: "Official xpuml.h, nm -D libxpuml.so, real node /dev/xpu* & /sys/class/xpu capture, target xpu-exporter image (HARD GATE before Phase 2 L2)"

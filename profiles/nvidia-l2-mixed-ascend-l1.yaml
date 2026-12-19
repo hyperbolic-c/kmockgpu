@@ -1,0 +1,44 @@
+apiVersion: kmockgpu.io/v1alpha1
+kind: MockNodeProfile
+metadata:
+  name: nvidia-l2-mixed-ascend-l1
+spec:
+  randomSeed: 20261219
+  kernelLog:
+    mode: simulated
+    hostWriteAuthorized: false
+  acceleratorGroups:
+    - name: nvidia-l2-pool
+      vendor: nvidia
+      fidelity: l2
+      model: "NVIDIA A100-SXM4-80GB"
+      driverVersion: "550.163.01"
+      count: 2
+      ownershipPlan:
+        resources:
+          - { resourceName: "nvidia.com/gpu", publisher: external, allocationEngine: device-plugin }
+        annotations:
+          - { key: "hami.io/node-nvidia-register", role: external-publisher }
+          - { key: "hami.io/node-handshake", role: protocol-coordinator }
+        metricsPublisher: external
+        hardwareSurfaces: kmockgpu
+      resources:
+        physical: { memoryBytes: 85899345920, smCount: 108, powerLimitMilliWatts: 400000 }
+        allocatable: { memoryBytes: 85899345920, computeBasisPoints: 10000 }
+
+    - name: ascend-l1-pool
+      vendor: ascend
+      fidelity: l1
+      model: "Ascend910B4"
+      driverVersion: "24.1.rc2"
+      count: 2
+      ownershipPlan:
+        resources:
+          - { resourceName: "huawei.com/Ascend910B4", publisher: kmockgpu, allocationEngine: device-plugin }
+        annotations:
+          - { key: "hami.io/node-register-Ascend910B4", role: single-publisher }
+        metricsPublisher: kmockgpu
+        hardwareSurfaces: disabled
+      resources:
+        physical: { memoryBytes: 34359738368, aiCores: 20, aiCPUs: 7, powerLimitMilliWatts: 350000 }
+        allocatable: { memoryBytes: 34359738368, computeBasisPoints: 10000 }

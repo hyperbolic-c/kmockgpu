@@ -1,0 +1,81 @@
+# Standalone reference copy of the kmockgpu-agent ValidatingAdmissionPolicy (K8s >= 1.30 GA, §6.1, P0-14).
+# When installing via Helm, deploy/helm/kmockgpu/templates/validating-admission-policy.yaml renders this automatically
+# bound to {{ .Release.Namespace }}. Replace 'kmockgpu-system' below if installing manually into another namespace.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kmockgpu-agent-node-scope
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]
+        resources: ["nodes", "pods"]
+  matchConditions:
+    - name: is-kmockgpu-agent
+      expression: "request.userInfo.username == 'system:serviceaccount:kmockgpu-system:kmockgpu-agent'"
+  validations:
+    - expression: >-
+        'authentication.kubernetes.io/node-name' in request.userInfo.extra &&
+        size(request.userInfo.extra['authentication.kubernetes.io/node-name']) == 1
+      message: "kmockgpu-agent token must carry a single bound node-name extra claim."
+    - expression: >-
+        request.resource.resource != 'nodes' ||
+        (
+          object.metadata.name == request.userInfo.extra['authentication.kubernetes.io/node-name'][0] &&
+          object.spec == oldObject.spec
+        )
+      message: "kmockgpu-agent may only update metadata on its own Node object."
+    - expression: >-
+        request.resource.resource != 'pods' ||
+        (
+          oldObject.spec.nodeName == request.userInfo.extra['authentication.kubernetes.io/node-name'][0] &&
+          object.spec == oldObject.spec
+        )
+      message: "kmockgpu-agent may only patch metadata on Pods scheduled to its own Node."
+    - expression: >-
+        (!has(object.metadata.finalizers) && !has(oldObject.metadata.finalizers) || object.metadata.finalizers == oldObject.metadata.finalizers) &&
+        (!has(object.metadata.ownerReferences) && !has(oldObject.metadata.ownerReferences) || object.metadata.ownerReferences == oldObject.metadata.ownerReferences)
+      message: "kmockgpu-agent must not mutate finalizers or ownerReferences."
+    - expression: >-
+        (has(object.metadata.annotations) ? object.metadata.annotations : {}).all(k,
+          (has(oldObject.metadata.annotations) && k in oldObject.metadata.annotations && oldObject.metadata.annotations[k] == object.metadata.annotations[k]) ||
+          k == 'hami-vnpu-core' ||
+          k == 'predicate-time' ||
+          k.startsWith('kmockgpu.io/') ||
+          k.startsWith('hami.io/') ||
+          k.startsWith('huawei.com/') ||
+          k.startsWith('metax-tech.com/') ||
+          k.startsWith('kunlunxin.com/')
+        ) &&
+        (has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}).all(k,
+          (has(object.metadata.annotations) && k in object.metadata.annotations && object.metadata.annotations[k] == oldObject.metadata.annotations[k]) ||
+          k == 'hami-vnpu-core' ||
+          k == 'predicate-time' ||
+          k.startsWith('kmockgpu.io/') ||
+          k.startsWith('hami.io/') ||
+          k.startsWith('huawei.com/') ||
+          k.startsWith('metax-tech.com/') ||
+          k.startsWith('kunlunxin.com/')
+        )
+      message: "kmockgpu-agent may only add, modify, or delete approved kmockgpu/HAMi/vendor annotations."
+    - expression: >-
+        (has(object.metadata.labels) ? object.metadata.labels : {}).all(k,
+          (has(oldObject.metadata.labels) && k in oldObject.metadata.labels && oldObject.metadata.labels[k] == object.metadata.labels[k]) ||
+          k.startsWith('kmockgpu.io/')
+        ) &&
+        (has(oldObject.metadata.labels) ? object.metadata.labels : {}).all(k,
+          (has(object.metadata.labels) && k in object.metadata.labels && object.metadata.labels[k] == oldObject.metadata.labels[k]) ||
+          k.startsWith('kmockgpu.io/')
+        )
+      message: "kmockgpu-agent may only add, modify, or delete kmockgpu.io/* labels."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kmockgpu-agent-node-scope-binding
+spec:
+  policyName: kmockgpu-agent-node-scope
+  validationActions: ["Deny"]

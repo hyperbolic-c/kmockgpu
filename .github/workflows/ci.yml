@@ -1,0 +1,235 @@
+name: kmockgpu CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kmockgpu-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit-and-integration:
+    name: Build, Vet, Unit & Integration (-race)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Check gofmt
+        run: |
+          unformatted="$(gofmt -l ./api ./cmd ./pkg ./tests)"
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Go vet & build all binaries
+        run: make vet build
+
+      - name: Validate all preset profiles (strict schema & worst-case proto.Size budget)
+        run: |
+          for p in profiles/*.yaml; do
+            echo "==> Validating $p"
+            ./bin/kmockctl validate --profile "$p"
+            ./bin/kmockctl explain --profile "$p"
+          done
+
+      - name: Fail-closed CLI security smoke checks
+        run: |
+          if ./bin/kmockgpu-nri --nri-sock=go.mod; then
+            echo "ERROR: kmockgpu-nri must reject non-socket path go.mod"
+            exit 1
+          fi
+          out="$(./bin/kmock-smi --vendor nvidia --profile profiles/four-vendor-l1-node.yaml)"
+          echo "$out" | grep -q "No devices were found"
+
+      - name: Run full test suite with -race
+        run: go test -race -count=1 -v ./tests/...
+
+  helm-lint-and-template:
+    name: Helm Lint & RBAC/VAP Policy Checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Helm
+        uses: azure/setup-helm@v4
+
+      - name: Helm lint
+        run: helm lint deploy/helm/kmockgpu
+
+      - name: Verify default least-privilege RBAC & VAP rendering
+        run: |
+          rendered="$(helm template kmockgpu deploy/helm/kmockgpu -n kmockgpu-ci)"
+          echo "$rendered" | grep -q "kind: ValidatingAdmissionPolicy"
+          echo "$rendered" | grep -q "system:serviceaccount:kmockgpu-ci:kmockgpu-agent"
+          if echo "$rendered" | grep -q 'resources: \["pods"\]'; then
+            echo "ERROR: default Helm values must NOT grant cluster-wide pods patch permission"
+            exit 1
+          fi
+
+      - name: Verify L1-B HAMi + NRI template rendering
+        run: |
+          rendered="$(helm template kmockgpu deploy/helm/kmockgpu -n kmockgpu-ci \
+            --set rbac.l1bHAMiEnabled=true \
+            --set nri.enabled=true)"
+          echo "$rendered" | grep -q 'resources: \["pods"\]'
+          echo "$rendered" | grep -q "kmockgpu-nri"
+
+  mokka-patch-and-strict-build:
+    name: Pinned Mokka (12eb12e) Patch & Strict NVML Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Fetch pinned NVIDIA/k8s-test-infra@12eb12e
+        run: |
+          git init mokka-ref
+          git -C mokka-ref remote add origin https://github.com/NVIDIA/k8s-test-infra.git
+          git -C mokka-ref fetch --depth 1 origin 12eb12e06c51ec0e3a1fc2f3a3a6fec352183d2d
+          git -C mokka-ref checkout FETCH_HEAD
+          git -C mokka-ref apply --check ../patches/mokka-12eb12e-fail-closed-isolation.patch
+
+      - name: Build strict fail-closed libnvidia-ml.so.1 & verify exported NVML symbols
+        run: |
+          ./scripts/build-mokka-strict-nvml.sh ./mokka-ref ./dist/mokka-strict
+          ls -lh ./dist/mokka-strict/libnvidia-ml.so.1
+          nm -D --defined-only ./dist/mokka-strict/libnvidia-ml.so.1 | grep -q "nvmlInit_v2"
+          nm -D --defined-only ./dist/mokka-strict/libnvidia-ml.so.1 | grep -q "nvmlDeviceGetCount_v2"
+
+  kind-e2e:
+    name: Kind Cluster Live E2E (Kubelet gRPC + VAP + 4-Vendor L1-A)
+    runs-on: ubuntu-latest
+    needs: [unit-and-integration, helm-lint-and-template]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Helm
+        uses: azure/setup-helm@v4
+
+      - name: Install kind v0.33.0 & kubectl
+        run: |
+          curl -sSLo /tmp/kind https://kind.sigs.k8s.io/dl/v0.33.0/kind-linux-amd64
+          chmod +x /tmp/kind
+          sudo mv /tmp/kind /usr/local/bin/kind
+          kind version
+          kubectl version --client
+
+      - name: Create Kind cluster
+        run: |
+          kind create cluster --name kmockgpu-e2e --wait 120s
+          kubectl get nodes -o wide
+
+      - name: Build & load kmockgpu image into Kind
+        run: |
+          docker build -t kmockgpu:ci .
+          kind load docker-image kmockgpu:ci --name kmockgpu-e2e
+
+      - name: Deploy kmockgpu via Helm with ValidatingAdmissionPolicy enabled
+        run: |
+          kubectl create namespace kmockgpu-system
+          kubectl -n kmockgpu-system create configmap kmockgpu-node-profile \
+            --from-file=profile.yaml=profiles/four-vendor-l1-node.yaml
+          helm install kmockgpu deploy/helm/kmockgpu \
+            --namespace kmockgpu-system \
+            --set image.repository=kmockgpu \
+            --set image.tag=ci \
+            --set image.pullPolicy=Never \
+            --set rbac.l1bHAMiEnabled=false \
+            --set validatingAdmissionPolicy.enabled=true \
+            --wait --timeout 180s
+          kubectl -n kmockgpu-system rollout status ds/kmockgpu-agent --timeout=120s
+
+      - name: Verify real kubelet Device Plugin registration for all 4 vendors
+        run: |
+          for i in $(seq 1 30); do
+            cap="$(kubectl get nodes -o jsonpath='{.items[0].status.capacity}')"
+            echo "Attempt $i capacity: $cap"
+            if echo "$cap" | grep -q '"nvidia.com/gpu":"2"' && \
+               echo "$cap" | grep -q '"huawei.com/Ascend910B4":"2"' && \
+               echo "$cap" | grep -q '"metax-tech.com/gpu":"2"' && \
+               echo "$cap" | grep -q '"kunlunxin.com/xpu":"2"'; then
+              echo "All 4 vendor resources registered on real kubelet!"
+              exit 0
+            fi
+            sleep 2
+          done
+          kubectl -n kmockgpu-system logs ds/kmockgpu-agent || true
+          exit 1
+
+      - name: Verify real Pod scheduling & real kubelet Allocate RPC
+        run: |
+          kubectl apply -f - <<'EOF'
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: kmockgpu-smoke-pod
+          spec:
+            restartPolicy: Never
+            containers:
+              - name: app
+                image: busybox:1.36
+                command: ["sh", "-c", "env | grep KMOCKGPU && sleep 5"]
+                resources:
+                  limits:
+                    nvidia.com/gpu: 1
+                    huawei.com/Ascend910B4: 1
+          EOF
+          kubectl wait --for=jsonpath='{.status.phase}'=Succeeded pod/kmockgpu-smoke-pod --timeout=120s
+          kubectl logs kmockgpu-smoke-pod
+          kubectl delete pod kmockgpu-smoke-pod --wait=true
+
+      - name: Verify Unified L1 Exporter /metrics inside cluster
+        run: |
+          pod="$(kubectl -n kmockgpu-system get pods -l app.kubernetes.io/name=kmockgpu-agent -o jsonpath='{.items[0].metadata.name}')"
+          kubectl -n kmockgpu-system port-forward "pod/$pod" 19400:9400 >/tmp/pf.log 2>&1 &
+          PF_PID=$!
+          trap 'kill $PF_PID 2>/dev/null || true' EXIT
+          sleep 2
+          metrics="$(curl -sf http://127.0.0.1:19400/metrics)"
+          echo "$metrics" | grep -q "DCGM_FI_DEV_GPU_TEMP"
+          echo "$metrics" | grep -q "npu_chip_info_hbm_total_memory"
+          echo "$metrics" | grep -q "mx_gpu_memory_total_bytes"
+          echo "$metrics" | grep -q "xpu_memory_total_bytes"
+
+      - name: Verify graceful Helm uninstall & cleanup (E17)
+        run: |
+          helm uninstall kmockgpu -n kmockgpu-system --wait
+          sleep 3
+          labels="$(kubectl get nodes -o jsonpath='{.items[0].metadata.labels}')"
+          echo "Post-uninstall node labels: $labels"
+          if echo "$labels" | grep -q "kmockgpu.io/"; then
+            echo "ERROR: residual kmockgpu.io/* node labels remained after uninstall"
+            exit 1
+          fi
+
+      - name: Diagnostics on failure
+        if: failure()
+        run: |
+          kubectl get nodes -o yaml || true
+          kubectl -n kmockgpu-system get pods -o wide || true
+          kubectl -n kmockgpu-system logs ds/kmockgpu-agent --tail=200 || true
+          kubectl describe pod kmockgpu-smoke-pod || true

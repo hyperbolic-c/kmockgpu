@@ -1,0 +1,50 @@
+# kmockgpu Helm Chart Values (Phase 1 Hardened Baseline)
+# Target Cluster Versions: Kubernetes v1.38.0 / containerd v2.4.3 / HAMi v2.11.1 / Mokka 12eb12e
+image:
+  repository: ghcr.io/hyperbolic-c/kmockgpu
+  tag: v0.1.0
+  pullPolicy: IfNotPresent
+
+# Least-privilege RBAC (§6.1): pods patch permission is OFF by default.
+# Enable ONLY when running L1-B HAMi Pod annotation coordination, paired with validatingAdmissionPolicy.enabled=true.
+rbac:
+  create: true
+  l1bHAMiEnabled: false
+
+# Enable Kubernetes >= 1.30 GA ValidatingAdmissionPolicy scoping agent patches to own node & approved keys (§6.1).
+validatingAdmissionPolicy:
+  enabled: true
+
+profile:
+  configMapName: kmockgpu-node-profile
+  fileName: profile.yaml
+
+paths:
+  runRoot: /run/kmockgpu
+  stateRoot: /var/lib/kmockgpu/state
+  devicePluginDir: /var/lib/kubelet/device-plugins
+  kubeletSock: /var/lib/kubelet/device-plugins/kubelet.sock
+  cdiDir: /var/run/cdi
+  mokkaDriverRoot: /var/lib/kmockgpu/mokka/driver
+
+metrics:
+  port: 9400
+
+nri:
+  enabled: false # Enable for L2 (e.g., NVIDIA L2 Mokka bridge); K3s without NRI keeps this false for L1-A/B/C.
+  socketPath: /var/run/nri/nri.sock
+  sharingRoute: path-b-hami-core # path-b-hami-core | path-a-restricted-config
+
+managementWhitelist:
+  - namespace: gpu-operator
+    serviceAccount: nvidia-dcgm-exporter
+    requiredLabels:
+      app: nvidia-dcgm-exporter
+  - namespace: kube-system
+    serviceAccount: nvidia-device-plugin
+    requiredLabels:
+      name: nvidia-device-plugin-ds
+  - namespace: kube-system
+    serviceAccount: hami-vgpu-device-plugin
+    requiredLabels:
+      app.kubernetes.io/component: hami-device-plugin

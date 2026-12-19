@@ -1,0 +1,148 @@
+From: kmockgpu Phase 1 Remediation <kmockgpu@local>
+Subject: [PATCH] mocknvml & nri: enforce unforgeable fail-closed strict isolation (P0-13)
+
+Target base commit: NVIDIA/k8s-test-infra@12eb12e
+
+Closes P0-13 in addition to P0-T04/T05/T06:
+1. engine/config.go (resolveConfigPath + LoadConfig): When compile-time
+   kmockStrictIsolation=="true" (or KMOCKGPU_STRICT_ISOLATION=1), NEVER trust
+   arbitrary container MOCK_NVML_CONFIG / MOCK_NVML_OVERRIDES paths! Only
+   trusted read-only mount paths (cdiConfigPath / nriConfigPath) are permitted;
+   any tampered env path or missing/invalid config fails closed to 0 devices
+   (never DefaultConfig 8 GPUs or MOCK_NVML_NUM_DEVICES).
+2. engine/config.go (yamlDeviceCount): Explicit num_devices: 0 in strict mode
+   returns 0 devices instead of falling back to 8 GPUs.
+3. engine/engine.go (detectVisibleDevicesAt): In strict mode, 0 present
+   /dev/nvidiaN nodes returns []int{} unless the config was loaded from a
+   trusted mount with isolation_mode == "management".
+4. internal/nri/inject/adjust.go (mountOverlay): Mounts config directory
+   strictly read-only ("ro") instead of writable ("rw").
+---
+diff --git a/internal/nri/inject/adjust.go b/internal/nri/inject/adjust.go
+--- a/internal/nri/inject/adjust.go
++++ b/internal/nri/inject/adjust.go
+@@ -233,7 +233,7 @@ func mountOverlay(cfg Config, adjustment *Adjustment) {
+ 			Source:      filepath.Join(cfg.HostOverlayPath, configRelPath),
+ 			Destination: filepath.Join(cfg.ContainerOverlayPath, configRelPath),
+ 			Type:        "bind",
+-			Options:     []string{"rbind", "rprivate", "rw", "nosuid", "nodev"},
++			Options:     []string{"rbind", "rprivate", "ro", "nosuid", "nodev"},
+ 		},
+ 	)
+ }
+diff --git a/pkg/gpu/mocknvml/engine/config.go b/pkg/gpu/mocknvml/engine/config.go
+--- a/pkg/gpu/mocknvml/engine/config.go
++++ b/pkg/gpu/mocknvml/engine/config.go
+@@ -47,6 +47,19 @@ var cdiConfigPath = "/etc/nvml-mock/config.yaml"
+ // its default container overlay path. A variable so tests can point it at a
+ // file they own.
+ var nriConfigPath = "/opt/nvml-mock/driver/config/config.yaml"
++
++// kmockStrictIsolation is baked at link time via:
++//   -ldflags "-X github.com/NVIDIA/k8s-test-infra/pkg/gpu/mocknvml/engine.kmockStrictIsolation=true"
++// so untrusted workload containers cannot disable fail-closed isolation via env vars.
++var kmockStrictIsolation = "false"
++
++func isStrictIsolation() bool {
++	return kmockStrictIsolation == "true" || os.Getenv("KMOCKGPU_STRICT_ISOLATION") == "1"
++}
++
++func isTrustedStrictConfigPath(p string) bool {
++	return p == cdiConfigPath || p == nriConfigPath
++}
+ 
+ // ClearConfigCache clears the cached configuration.
+ // Use in tests to ensure clean state between test runs.
+@@ -91,6 +104,7 @@ func LoadConfig() *Config {
+ 	}
+ 
+ 	config := DefaultConfig()
++	strict := isStrictIsolation()
+ 
+ 	// Check for YAML config file first
+ 	if configPath != "" {
+@@ -102,6 +116,14 @@ func LoadConfig() *Config {
+ 		warnLog("Failed to load YAML config from %s: %v, falling back to defaults\n", configPath, err)
+ 	}
+ 
++	if strict {
++		// Fail-closed: never fall back to DefaultConfig (8 GPUs) or env overrides.
++		config.NumDevices = 0
++		configCache = config
++		configCachePath = configPath
++		return config
++	}
++
+ 	// Fall back to environment variable overrides
+ 	if num := os.Getenv("MOCK_NVML_NUM_DEVICES"); num != "" {
+ 		if val, err := strconv.Atoi(num); err == nil && val >= 0 {
+@@ -172,7 +194,7 @@ func topologyPath(configPath string) string {
+ // config path. MOCK_NVML_OVERRIDES wins; otherwise overrides.yaml sits next to
+ // config.yaml. Returns "" when no config path is known.
+ func ConfigOverridePathFor(configPath string) string {
+-	if p := os.Getenv("MOCK_NVML_OVERRIDES"); p != "" {
++	if p := os.Getenv("MOCK_NVML_OVERRIDES"); p != "" && !isStrictIsolation() {
+ 		return p
+ 	}
+ 	if configPath == "" {
+@@ -195,8 +217,16 @@ func ConfigOverridePathFor(configPath string) string {
+ // container whose launcher rebuilt the environment, such as a Slurm job, which
+ // gets the env of whoever ran srun rather than of the slurmd it runs under.
+ func resolveConfigPath() string {
++	strict := isStrictIsolation()
+ 	if configPath := os.Getenv("MOCK_NVML_CONFIG"); configPath != "" {
+-		return configPath
++		if !strict {
++			return configPath
++		}
++		// P0-13: In strict mode, reject untrusted container-supplied paths (fail closed to "").
++		if !isTrustedStrictConfigPath(configPath) {
++			return ""
++		}
++		return configPath
+ 	}
+ 	if configPath := discoverConfigPath(); configPath != "" {
+ 		return configPath
+@@ -1240,6 +1269,9 @@ func yamlDeviceCount(config *YAMLConfig) int {
+ // runtime GPU count so the .so knows the desired count without consumers
+ // needing to set env vars.
+ func yamlDeviceCount(config *YAMLConfig) int {
++	if (isStrictIsolation() || config.System.StrictIsolation) && config.System.NumDevices == 0 && len(config.Devices) == 0 {
++		return 0
++	}
+ 	if config.System.NumDevices > 0 {
+ 		return config.System.NumDevices
+ 	}
+diff --git a/pkg/gpu/mocknvml/engine/config_types.go b/pkg/gpu/mocknvml/engine/config_types.go
+--- a/pkg/gpu/mocknvml/engine/config_types.go
++++ b/pkg/gpu/mocknvml/engine/config_types.go
+@@ -45,6 +45,8 @@ type SystemConfig struct {
+ 	CUDAVersionMajor int    `json:"cuda_version_major"`
+ 	CUDAVersionMinor int    `json:"cuda_version_minor"`
+ 	NumDevices       int    `json:"num_devices,omitzero"`
++	StrictIsolation  bool   `json:"strict_isolation,omitempty"`
++	IsolationMode    string `json:"isolation_mode,omitempty"`
+ 
+ 	// ProductName is the system's DMI product name, the string a real node
+ 	// reports in /sys/class/dmi/id/product_name and GPU Feature Discovery
+diff --git a/pkg/gpu/mocknvml/engine/engine.go b/pkg/gpu/mocknvml/engine/engine.go
+--- a/pkg/gpu/mocknvml/engine/engine.go
++++ b/pkg/gpu/mocknvml/engine/engine.go
+@@ -848,7 +848,16 @@ func detectVisibleDevicesAt(pathFmt string, config *Config) []int {
+ 	// No filtering if all devices exist or none exist.
+ 	// "None exist" handles the host/driver-plugin case where /dev/nvidia*
+ 	// nodes are not at /dev/ but the library should still expose all devices.
+-	if absent == 0 || len(present) == 0 {
++	if len(present) == 0 {
++		strict := isStrictIsolation() ||
++			(config.YAMLConfig != nil && config.YAMLConfig.System.StrictIsolation)
++		isMgmt := config.YAMLConfig != nil && config.YAMLConfig.System.IsolationMode == "management"
++		if strict && !isMgmt {
++			return []int{}
++		}
++		return nil
++	}
++	if absent == 0 {
+ 		return nil
+ 	}
+ 

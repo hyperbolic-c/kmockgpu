@@ -1,0 +1,111 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: kmockgpu-agent
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: kmockgpu
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kmockgpu-agent
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kmockgpu-agent
+    spec:
+      serviceAccountName: kmockgpu-agent
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: agent
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["/usr/local/bin/kmockgpu-agent"]
+          args:
+            - "--cluster-mode=true"
+            - "--watch-pods={{ .Values.rbac.l1bHAMiEnabled }}"
+            - "--profile=/etc/kmockgpu/{{ .Values.profile.fileName }}"
+            - "--run-root={{ .Values.paths.runRoot }}"
+            - "--state-root={{ .Values.paths.stateRoot }}"
+            - "--dp-dir={{ .Values.paths.devicePluginDir }}"
+            - "--kubelet-sock={{ .Values.paths.kubeletSock }}"
+            - "--cdi-dir={{ .Values.paths.cdiDir }}"
+            - "--mokka-driver-root={{ .Values.paths.mokkaDriverRoot }}"
+            - "--nri-sock={{ .Values.nri.socketPath }}"
+            - "--metrics-addr=:{{ .Values.metrics.port }}"
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          ports:
+            - name: metrics
+              containerPort: {{ .Values.metrics.port }}
+          volumeMounts:
+            - name: profile
+              mountPath: /etc/kmockgpu
+              readOnly: true
+            - name: run-root
+              mountPath: {{ .Values.paths.runRoot }}
+            - name: state-root
+              mountPath: {{ .Values.paths.stateRoot }}
+            - name: device-plugins
+              mountPath: {{ .Values.paths.devicePluginDir }}
+            - name: cdi-dir
+              mountPath: {{ .Values.paths.cdiDir }}
+            - name: mokka-driver-root
+              mountPath: {{ .Values.paths.mokkaDriverRoot }}
+            {{- if .Values.nri.enabled }}
+            - name: nri-sock
+              mountPath: /var/run/nri
+              readOnly: true
+            {{- end }}
+        {{- if .Values.nri.enabled }}
+        - name: nri
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["/usr/local/bin/kmockgpu-nri"]
+          args:
+            - "--nri-sock={{ .Values.nri.socketPath }}"
+            - "--run-root={{ .Values.paths.runRoot }}"
+            - "--driver-root={{ .Values.paths.mokkaDriverRoot }}"
+            - "--sharing-route={{ .Values.nri.sharingRoute }}"
+          volumeMounts:
+            - name: nri-sock
+              mountPath: /var/run/nri
+            - name: run-root
+              mountPath: {{ .Values.paths.runRoot }}
+            - name: mokka-driver-root
+              mountPath: {{ .Values.paths.mokkaDriverRoot }}
+              readOnly: true
+        {{- end }}
+      volumes:
+        - name: profile
+          configMap:
+            name: {{ .Values.profile.configMapName }}
+        - name: run-root
+          hostPath:
+            path: {{ .Values.paths.runRoot }}
+            type: DirectoryOrCreate
+        - name: state-root
+          hostPath:
+            path: {{ .Values.paths.stateRoot }}
+            type: DirectoryOrCreate
+        - name: device-plugins
+          hostPath:
+            path: {{ .Values.paths.devicePluginDir }}
+            type: Directory
+        - name: cdi-dir
+          hostPath:
+            path: {{ .Values.paths.cdiDir }}
+            type: DirectoryOrCreate
+        - name: mokka-driver-root
+          hostPath:
+            path: {{ .Values.paths.mokkaDriverRoot }}
+            type: DirectoryOrCreate
+        {{- if .Values.nri.enabled }}
+        - name: nri-sock
+          hostPath:
+            path: /var/run/nri
+            type: Directory
+        {{- end }}

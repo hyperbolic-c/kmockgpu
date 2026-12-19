@@ -1,6 +1,6 @@
 # kmockgpu：统一多厂商异构 GPU/NPU 模拟框架架构设计方案（v2.1）
 
-> **文档状态**：Architecture Design v2.1（已纳入首轮审查及第二轮复审的 7 项残余 P0 与 10 项残余 P1 设计修正；当前处于 Phase 0 契约取证与核心原型验证准备阶段，MVP 实施范围将在 Phase 0 退出门禁通过后正式冻结）
+> **文档状态**：Architecture Design v2.1（已完成 Phase 0 全部 10 项退出门禁 `P0-T01 ~ P0-T10` 原型验证，见 [Phase 0 报告](phase0-report.md)；目标集群依赖已按最新稳定版锁定为 **Kubernetes `v1.38.0` / Kind `v0.33.0` (`v1.37.0`) / K3s `v1.37.4+k3s1` / containerd `v2.4.3` / HAMi `v2.11.1` / Mokka `12eb12e`**，详见 [version-matrix.yaml](vendors/version-matrix.yaml)）
 >
 > **目标范围**：在无物理加速卡的 Kubernetes 集群（Kind / 标准 containerd CPU 节点，以及经能力探测确认边界的 K3s 节点）上，统一模拟 **NVIDIA GPU、华为昇腾（Ascend NPU）、沐曦（MetaX GPU）、百度昆仑芯（KunlunXin XPU）** 等多厂商异构算力环境，支撑 **K8s 调度与算力切分（HAMi / Volcano / DRA）、监控告警与拓扑发现、故障注入与自愈链路验证，以及指定版本矩阵内的厂商原生组件与 CLI 工具测试**。
 

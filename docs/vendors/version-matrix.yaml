@@ -1,0 +1,55 @@
+# kmockgpu Phase 0 Locked Target Version & License Matrix
+# Frozen: 2026-12-19 (Latest stable cluster baseline per Phase 0 sign-off)
+schemaVersion: kmockgpu.io/version-matrix/v1alpha1
+lockedAt: "2026-12-19"
+baselinePolicy: "latest-stable"
+
+clusterTargets:
+  kubernetes:
+    version: "v1.38.0"
+    kindDefaultNodeImage: "kindest/node:v1.37.0"
+    apiCompatibilityMin: "v1.30.0" # Required for ValidatingAdmissionPolicy GA
+    license: "Apache-2.0"
+    notes: "Latest stable upstream Kubernetes (v1.38.0); Kind v0.33.0 default image uses v1.37.0."
+  containerd:
+    version: "v2.4.3"
+    nriDefaultEnabled: true
+    nriCdiBugFixedSince: "v2.1.0"
+    license: "Apache-2.0"
+    notes: "containerd 2.1+ resolves the 2.0.x NRI+CDI device drop defect and enables NRI by default."
+  kind:
+    version: "v0.33.0"
+    license: "Apache-2.0"
+    notes: "Primary local E2E target with containerd 2.x NRI enabled."
+  k3s:
+    version: "v1.37.4+k3s1"
+    embeddedContainerd: "v2.3.x"
+    license: "Apache-2.0"
+    notes: "Secondary target; NRI availability is always probed dynamically by kmockctl doctor."
+
+ecosystemDependencies:
+  hami:
+    version: "v2.11.1"
+    chartRepo: "https://project-hami.github.io/HAMi/"
+    license: "Apache-2.0"
+    notes:
+      - "Latest stable release (v2.11.1, patch-compatible with v2.11.0 used in Mokka's HAMi guide)."
+      - "Includes #3339 memoryFactor quota scaling alignment fix and stricter startup config validation."
+      - "Supports Ascend template (hard), hami-core (soft), and ENPU modes; dual-format vnpus ConfigMap parsing."
+      - "Default Ascend910B4 templates: vir05_1c_8g (8 GiB), vir10_3c_16g (16 GiB)."
+  nvidiaMokka:
+    repo: "https://github.com/NVIDIA/k8s-test-infra"
+    commit: "12eb12e"
+    chartVersionRef: "0.7.0"
+    license: "Apache-2.0"
+    usageBoundary: "Pinned L2 NVIDIA reference/bridge with mandatory Phase 0 fail-closed isolation patch (patches/mokka-12eb12e-fail-closed-isolation.patch)."
+  hamiMockDevicePlugin:
+    repo: "https://github.com/Project-HAMi/mock-device-plugin"
+    commit: "8be1424"
+    license: "Apache-2.0"
+    usageBoundary: "Reference-only for resource naming, annotation codecs, and Ascend vnpus YAML compatibility; runtime framework NOT reused."
+
+toolchain:
+  go: "1.27.3"
+  protobuf: "v1.36.12"
+  k8sClientLibs: "v0.37.2"

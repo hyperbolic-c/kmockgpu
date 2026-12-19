@@ -1,0 +1,36 @@
+apiVersion: kmockgpu.io/v1alpha1
+kind: MockNodeProfile
+metadata:
+  name: high-memory-8x80g-l1
+spec:
+  randomSeed: 20261219
+  kernelLog:
+    mode: simulated
+    hostWriteAuthorized: false
+  acceleratorGroups:
+    - name: ascend-8x80g-pool
+      vendor: ascend
+      fidelity: l1
+      model: "Ascend910B-80G"
+      driverVersion: "24.1.rc2"
+      count: 8
+      ownershipPlan:
+        resources:
+          - { resourceName: "huawei.com/Ascend910B-80G", publisher: kmockgpu, allocationEngine: device-plugin }
+          - { resourceName: "huawei.com/Ascend910B-80G-memory", publisher: kmockgpu, allocationEngine: device-plugin }
+          - { resourceName: "huawei.com/Ascend910B-80G-core", publisher: kmockgpu, allocationEngine: device-plugin }
+        metricsPublisher: kmockgpu
+        hardwareSurfaces: disabled
+      resources:
+        physical: { memoryBytes: 85899345920, aiCores: 24, aiCPUs: 8, powerLimitMilliWatts: 400000 }
+        allocatable: { memoryBytes: 85899345920, computeBasisPoints: 10000 }
+        registration:
+          memoryUnit: MiB
+          memoryFactor: 16 # 8 x 81920 MiB / 16 = 40960 units (~1.1 MiB worst-case proto.Size(), safely < 3 MiB budget)
+          roundingPolicy: ceil
+          maxListAndWatchBytes: 3145728
+          includeTopology: true
+      hami:
+        enabled: true
+        compatibilityVersion: v2.11.1
+        nodePartitionMode: hami-vnpu-core
