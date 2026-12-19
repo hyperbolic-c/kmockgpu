@@ -75,13 +75,16 @@ jobs:
 
       - name: Verify default least-privilege RBAC & VAP rendering
         run: |
-          rendered="$(helm template kmockgpu deploy/helm/kmockgpu -n kmockgpu-ci)"
+          rendered="$(helm template kmockgpu deploy/helm/kmockgpu -n kmockgpu-ci --no-hooks)"
           echo "$rendered" | grep -q "kind: ValidatingAdmissionPolicy"
           echo "$rendered" | grep -q "system:serviceaccount:kmockgpu-ci:kmockgpu-agent"
           if echo "$rendered" | grep -q 'resources: \["pods"\]'; then
             echo "ERROR: default Helm values must NOT grant cluster-wide pods patch permission"
             exit 1
           fi
+          with_hooks="$(helm template kmockgpu deploy/helm/kmockgpu -n kmockgpu-ci)"
+          echo "$with_hooks" | grep -q '"helm.sh/hook": pre-delete'
+          echo "$with_hooks" | grep -q "kmockgpu-pre-delete-drain"
 
       - name: Verify L1-B HAMi + NRI template rendering
         run: |
@@ -218,11 +221,16 @@ jobs:
       - name: Verify graceful Helm uninstall & cleanup (E17)
         run: |
           helm uninstall kmockgpu -n kmockgpu-system --wait
-          sleep 3
           labels="$(kubectl get nodes -o jsonpath='{.items[0].metadata.labels}')"
+          annos="$(kubectl get nodes -o jsonpath='{.items[0].metadata.annotations}')"
           echo "Post-uninstall node labels: $labels"
+          echo "Post-uninstall node annotations: $annos"
           if echo "$labels" | grep -q "kmockgpu.io/"; then
             echo "ERROR: residual kmockgpu.io/* node labels remained after uninstall"
+            exit 1
+          fi
+          if echo "$annos" | grep -q "kmockgpu.io/"; then
+            echo "ERROR: residual kmockgpu.io/* node annotations remained after uninstall"
             exit 1
           fi
 

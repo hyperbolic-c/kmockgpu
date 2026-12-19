@@ -15,6 +15,11 @@ rbac:
 validatingAdmissionPolicy:
   enabled: true
 
+# Helm pre-delete hook drains the agent DaemonSet BEFORE RBAC/VAP are removed so every node's
+# agent cleanly revokes its own kmockgpu.io/* Node labels/annotations on SIGTERM (E17).
+uninstallHook:
+  enabled: true
+
 profile:
   configMapName: kmockgpu-node-profile
   fileName: profile.yaml

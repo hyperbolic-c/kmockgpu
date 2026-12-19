@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -18,6 +19,8 @@ import (
 	"github.com/hyperbolic-c/kmockgpu/pkg/l1"
 	"github.com/hyperbolic-c/kmockgpu/pkg/ownership"
 	"github.com/hyperbolic-c/kmockgpu/pkg/state"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func main() {
@@ -36,8 +39,19 @@ func main() {
 		mokkaDriverRoot  = flag.String("mokka-driver-root", "/var/lib/kmockgpu/mokka/driver", "Staged Mokka read-only driver root")
 		metricsAddr      = flag.String("metrics-addr", ":9400", "Unified L1 Exporter HTTP listen address")
 		uninstallTimeout = flag.Duration("uninstall-timeout", 10*time.Second, "Bounded timeout for graceful Revoke -> Discard uninstall")
+		preDeleteDrain   = flag.Bool("pre-delete-drain", false, "Helm pre-delete hook mode: delete agent DaemonSet and wait for pods to finish graceful uninstall while RBAC/VAP remain active")
+		drainNamespace   = flag.String("namespace", "", "Namespace of the kmockgpu-agent DaemonSet (used with --pre-delete-drain)")
+		drainDaemonSet   = flag.String("daemonset", "kmockgpu-agent", "DaemonSet name to drain (used with --pre-delete-drain)")
+		drainPodSelector = flag.String("pod-selector", "app.kubernetes.io/name=kmockgpu-agent", "Pod label selector to wait on during --pre-delete-drain")
 	)
 	flag.Parse()
+
+	if *preDeleteDrain {
+		if err := runPreDeleteDrain(context.Background(), *kubeconfig, *drainNamespace, *drainDaemonSet, *drainPodSelector, *uninstallTimeout); err != nil {
+			log.Fatalf("pre-delete drain failed: %v", err)
+		}
+		return
+	}
 
 	if *profilePath == "" {
 		log.Fatal("--profile is required")
@@ -191,4 +205,46 @@ func main() {
 		log.Fatalf("graceful uninstall completed with error: %v", err)
 	}
 	log.Println("kmockgpu-agent cleanly uninstalled.")
+}
+
+// runPreDeleteDrain runs inside a Helm pre-delete hook BEFORE Helm tears down RBAC & VAP (E17):
+// it deletes the agent DaemonSet first and waits for every agent Pod to receive SIGTERM and complete
+// its node-scoped RemoveManagedMetadata & socket/CDI revocation while its bound SA token is still valid.
+func runPreDeleteDrain(ctx context.Context, kubeconfig, namespace, daemonSetName, podSelector string, timeout time.Duration) error {
+	if namespace == "" {
+		return errors.New("--namespace is required for --pre-delete-drain")
+	}
+	if timeout <= 0 {
+		timeout = 45 * time.Second
+	}
+	cs, err := kube.NewClientset(kubeconfig)
+	if err != nil {
+		return fmt.Errorf("connect kubernetes api server: %w", err)
+	}
+	drainCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	if err := cs.AppsV1().DaemonSets(namespace).Delete(drainCtx, daemonSetName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("delete daemonset %s/%s: %w", namespace, daemonSetName, err)
+	}
+	log.Printf("pre-delete drain: deleted daemonset %s/%s; waiting for agent pods (%s) to terminate cleanly...",
+		namespace, daemonSetName, podSelector)
+
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		pods, err := cs.CoreV1().Pods(namespace).List(drainCtx, metav1.ListOptions{LabelSelector: podSelector})
+		if err != nil {
+			return fmt.Errorf("list agent pods in %s: %w", namespace, err)
+		}
+		if len(pods.Items) == 0 {
+			log.Printf("pre-delete drain: all kmockgpu-agent pods cleanly uninstalled.")
+			return nil
+		}
+		select {
+		case <-drainCtx.Done():
+			return fmt.Errorf("timed out waiting for %d agent pod(s) to finish graceful uninstall: %w", len(pods.Items), drainCtx.Err())
+		case <-ticker.C:
+		}
+	}
 }
