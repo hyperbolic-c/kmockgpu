@@ -74,6 +74,19 @@ func (p *nriSidecarPlugin) CreateContainer(ctx context.Context, pod *nriapi.PodS
 	allocSet := p.lookupAuthoritativeAllocationSet(req.PodUID, req.ContainerName)
 	out := &nriapi.ContainerAdjustment{}
 
+	// 0. E15 Consumption-Time DRA CDI Guard (Codex P0-14): if containerd applied a DRA CDI mount under
+	// /run/kmockgpu/dra/<driver>/<claimUID>/..., verify HMAC, claimUID binding, epoch, and TTL fail-closed!
+	if p.requireCDI && p.cdiDir != "" {
+		var mountDests []string
+		for _, m := range ctr.GetMounts() {
+			mountDests = append(mountDests, m.GetDestination())
+		}
+		agentEpoch := readAgentEpoch(filepath.Join(p.stateRoot, "agent-epoch"))
+		if err := inject.VerifyContainerDRACDI(p.cdiDir, filepath.Join(p.stateRoot, "cdi-trust.key"), agentEpoch, mountDests, time.Now().UTC()); err != nil {
+			return nil, nil, err
+		}
+	}
+
 	// 1. Unified Multi-Vendor L2 path (Ascend libdcmi.so, etc.) using signed hardware manifest + E15 CDI guard (P0-01)!
 	manifestPath := filepath.Join(p.hwRoot, "hardware-manifest.json")
 	if tree, err := hw.LoadManifest(manifestPath); err == nil && len(tree.ActiveVendors) > 0 {

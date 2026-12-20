@@ -78,4 +78,43 @@ metadata:
 spec:
   policyName: kmockgpu-agent-node-scope-{{ .Release.Namespace }}
   validationActions: ["Deny"]
+{{- if .Values.dra.enabled }}
+---
+# Dedicated ResourceSlice ValidatingAdmissionPolicy isolating kmockgpu-agent DRA mutations to its own Node (Codex P1-11).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kmockgpu-agent-dra-slice-scope-{{ .Release.Namespace }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["resource.k8s.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["resourceslices"]
+  matchConditions:
+    - name: is-kmockgpu-agent
+      expression: "request.userInfo.username == 'system:serviceaccount:{{ .Release.Namespace }}:kmockgpu-agent'"
+  validations:
+    - expression: >-
+        'authentication.kubernetes.io/node-name' in request.userInfo.extra &&
+        size(request.userInfo.extra['authentication.kubernetes.io/node-name']) == 1
+      message: "kmockgpu-agent token must carry a single bound node-name extra claim."
+    - expression: >-
+        request.operation == 'DELETE' ?
+          (has(oldObject.spec.nodeName) && oldObject.spec.nodeName == request.userInfo.extra['authentication.kubernetes.io/node-name'][0] &&
+           has(oldObject.metadata.labels) && 'kmockgpu.io/managed-by' in oldObject.metadata.labels && oldObject.metadata.labels['kmockgpu.io/managed-by'] == 'kmockgpu-dra') :
+          (has(object.spec.nodeName) && object.spec.nodeName == request.userInfo.extra['authentication.kubernetes.io/node-name'][0] &&
+           has(object.metadata.labels) && 'kmockgpu.io/managed-by' in object.metadata.labels && object.metadata.labels['kmockgpu.io/managed-by'] == 'kmockgpu-dra')
+      message: "kmockgpu-agent may only create, update, or delete kmockgpu-dra ResourceSlices bound to its own Node."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kmockgpu-agent-dra-slice-scope-binding-{{ .Release.Namespace }}
+spec:
+  policyName: kmockgpu-agent-dra-slice-scope-{{ .Release.Namespace }}
+  validationActions: ["Deny"]
+{{- end }}
 {{- end }}

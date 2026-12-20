@@ -98,7 +98,7 @@ func (p *Plugin) BuildResources(view model.ImmutableView) ([]model.ResourceSpec,
 			factor = 1
 		}
 		for _, r := range group.OwnershipPlan.Resources {
-			if r.Publisher != ownership.PublisherKmockGPU {
+			if !ownership.IsDevicePluginResource(r) {
 				continue
 			}
 			switch {

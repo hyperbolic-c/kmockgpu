@@ -1,0 +1,33 @@
+# kmockgpu Phase 3 Delivery & Codex Remediation Report
+
+> **Target Architecture**: [architecture.md](architecture.md) (v2.1, §5.6, §6.3, §7 Phase 3, §8 E16)
+> **Honest Status Taxonomy (P2-12)**: Strictly separates `UNIT_PASS`, `INTEGRATION_PASS` (multi-component UDS/gRPC/WAL/controller integration), `NATIVE_UNVERIFIED` (pending live cluster kubelet DRA / K8s API admission / containerd CDI runtime E2E), and `E2E_PASS`.
+
+---
+
+## 1. Delivered & Production-Hardened Phase 3 Subsystems
+
+| Subsystem | Code & Production Wiring | Verification Status | Remaining Native Gate |
+| :--- | :--- | :--- | :--- |
+| **Cluster CRDs (`MockAcceleratorProfile` / `MockNodePool` / `MockFaultPolicy`)** | [crds.go](../api/v1alpha1/crds.go), [kmockgpu.io_crds.yaml](../deploy/crds/kmockgpu.io_crds.yaml), Helm [crds/](../deploy/helm/kmockgpu/crds/kmockgpu.io_crds.yaml) | **`UNIT_PASS` / `INTEGRATION_PASS`** | Real K8s API Server CEL admission E2E (`NATIVE_UNVERIFIED`) |
+| **Cluster CRD Controller (`kmockgpu-controller`) + Agent Controller Sync** | [reconciler.go](../pkg/controller/reconciler.go), [kube_store.go](../pkg/controller/kube_store.go), [fault_intents.go](../pkg/controller/fault_intents.go), [controller_sync.go](../pkg/agent/controller_sync.go), [cmd/kmockgpu-controller](../cmd/kmockgpu-controller/main.go), Helm [controller.yaml](../deploy/helm/kmockgpu/templates/controller.yaml) | **`INTEGRATION_PASS`** | Live K8s Lease leader election + controller-to-agent ConfigMap watch E2E (`NATIVE_UNVERIFIED`) |
+| **Kubernetes DRA Contract (`ResourceSlice` + `DRAPluginServer` + CDI + `E16`)** | [slice.go](../pkg/dra/slice.go), [cdi.go](../pkg/dra/cdi.go), [plugin.go](../pkg/dra/plugin.go), [dra_surface.go](../pkg/agent/dra_surface.go), [dra_cdi_guard.go](../pkg/inject/dra_cdi_guard.go), [dra-mixed-nvidia-ascend.yaml](../profiles/dra-mixed-nvidia-ascend.yaml) | **`INTEGRATION_PASS`** | Live kubelet v1.37/v1.38 `ResourceClaim` scheduling & containerd CDI consumption E2E (`NATIVE_UNVERIFIED`) |
+| **`kmock-capture` Four-Step Evidence & Diff Pipeline + `kmockctl diff`** | [pkg/capture](../pkg/capture), [cmd/kmock-capture](../cmd/kmock-capture/main.go), [cmd/kmockctl](../cmd/kmockctl/main.go) | **`INTEGRATION_PASS`** | Real GPU/NPU host capture & golden fixture CI gate (`NATIVE_UNVERIFIED`) |
+| **KWOK Sharded Data-Plane Planner & Cost Evaluation** | [sharding.go](../pkg/scale/sharding.go), [phase3-kwok-evaluation.md](phase3-kwok-evaluation.md) | **`UNIT_PASS`** | Assumption-driven sizing model; live KWOK cluster benchmark not yet executed |
+
+---
+
+## 2. Codex Phase 3 Review Remediation Summary (`15 P0 / 23 P1 / 12 P2`)
+
+All blocking & high-severity findings from the Codex (`gpt-6.3-astra` / `high`) Phase 3 adversarial review ([codex-phase3-review.md](file:///Users/liam/.gemini/antigravity-cli/brain/b54b790e-ab6e-4916-9dc0-9853b51718eb/scratch/codex-phase3-review.md)) were addressed and locked with dedicated regression tests in [codex_phase3_regression_test.go](../tests/remediation/codex_phase3_regression_test.go):
+
+- **Controller & Agent Wiring (`P0-01` ~ `P0-06`, `P1-01` ~ `P1-10`, `P2-04` ~ `P2-05`)**:
+  - Wired `--controller-managed` / `--profile-namespace` mode in `kmockgpu-agent` & Helm DaemonSet so agents load per-node `kmockgpu-node-profile-<nodeName>` ConfigMaps (`P0-01`) and reconcile multi-device `kmockgpu-node-faults-<nodeName>` ConfigMaps with real `AgentEpoch` / `FaultID` / `Sequence` acknowledgements (`P0-02`).
+  - Persisted durable `ControllerCheckpoint` (`kmockgpu-controller-checkpoint` ConfigMap) with terminal `Expired` phase per `(PolicyUID, Generation)` (`P0-03`, `P1-01`), shared-target owner refcounting & explicit `action: clear` (`P1-03`), retryable `ClearPending` cleanup (`P1-02`), Kubernetes Lease leader election (`P1-04`), gated `/readyz` (`P2-04`), and ordered controller-before-agent uninstall drain (`P2-05`).
+  - Separated desired node ownership from transient write failures so GC never deletes valid ConfigMaps on write error (`P0-04`), preserved ConfigMaps while `paused: true` (`P1-08`), verified ConfigMap ownership & UID/RV delete preconditions (`P0-05`), isolated per-object decode errors (`P1-06`), fenced status updates by UID/Generation (`P1-07`), fixed empty-value map selector bug (`P0-06`), scoped controller ConfigMap CRUD to a namespaced `Role` removing unrestricted Node patch (`P1-10`), and added strict OpenAPI v3 + CEL CRD schemas (`P1-05`) packaged under `deploy/helm/kmockgpu/crds/`.
+- **Kubernetes DRA & `E16` (`P0-07` ~ `P0-14`, `P1-11` ~ `P1-21`, `P2-01` ~ `P2-03`)**:
+  - Normalized omitted `allocationEngine` to `device-plugin` + added runtime DP∩DRA DeviceUID intersection guard (`P0-07`), canonical lowercase BDF & deterministic node-wide automatic BDFs (`P1-21`), strict DRA driver/pool/attribute validation (`P1-16`), persisted `ownership-checkpoint.json` active-allocation guard (`P1-20`), HAMi group/DRA anti-crossing (`P1-19`), and explicit `--enable-dra` gate (`P2-03`).
+  - Enforced strict `claim.UID == ref.Uid` and authoritative `<driver, pool, deviceName>` DRA-only lookup (`P0-08`), driver-scoped synthetic identity preventing multi-driver collisions (`P0-09`), per-request isolated mount paths (`/run/kmockgpu/dra/<driver>/<claimUID>/<req>`) (`P0-10`), per-claim mutex + unique atomic temp files (`P0-11`), compensating `WALRolledBack` on UDS failure (`P0-12`), monotonic per-claim preparation generation preventing tombstone poisoning on reuse (`P0-13`), claimUID-bound `VerifyClaimSpec` + consumption-time `VerifyContainerDRACDI` in `kmockgpu-nri` (`P0-14`, `P2-02`), periodic DRA CDI renewal (`P1-12`), `ConsumedCapacity` explicit-zero / `ShareID` / `AdminAccess` guards (`P1-13`), `firstAvailable` subrequest normalization (`P1-14`), collision-resistant `ResourceSlice` names + restart generation seeding + Node `OwnerReferences` (`P1-17`, `P1-18`), dedicated `ResourceSlice` `ValidatingAdmissionPolicy` (`P1-11`), and local goroutine pointer capture + driver-scoped CDI cleanup (`P2-01`).
+- **`kmock-capture` & KWOK Scale (`P0-15`, `P1-22` ~ `P1-23`, `P2-06` ~ `P2-11`)**:
+  - Rebuilt `Scrub()` with schema- & pattern-aware discovery across Host/SMI/HAMi/Metrics + deterministic longest-first boundary-aware single-pass replacement eliminating overlapping IP prefix corruption (`10.0.0.1` vs `10.0.0.10`), and fixed `CaptureFromAgentView()` to leave `Scrubbed=false` (`P0-15`).
+  - Added PCI class filtering, unknown NUMA `-1`, honest `EvidenceSources`, `--allow-inferred` gate (`P1-22`, `P2-06`), fail-closed `ValidateGolden()` rejecting `{}` (`P1-23`), heterogeneous group check (`P2-07`), proper quoted/escaped Prometheus parser (`P2-08`), `0600` atomic raw capture writes (`P2-09`), and exact DRA etcd byte formula (`P2-10`, `P2-11`).

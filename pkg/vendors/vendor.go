@@ -1,6 +1,7 @@
 package vendors
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"strings"
 	"sync"
@@ -96,10 +97,17 @@ func BuildWholeCardInventory(
 	slots := group.Slots
 	if len(slots) == 0 {
 		slots = make([]v1alpha1.SlotSpec, group.Count)
+		// P1-21: Derive a deterministic group-scoped PCI domain/bus base so multiple groups
+		// without explicit BDFs never collide at 0000:01:00.0!
+		gh := sha256.Sum256([]byte(node.NodeName + "|" + group.Name))
+		domain := (uint16(gh[0])<<8 | uint16(gh[1])) & 0x0fff
+		if domain == 0 {
+			domain = 1
+		}
 		for i := range group.Count {
 			slots[i] = v1alpha1.SlotSpec{
 				SlotKey:   fmt.Sprintf("slot-%d", i),
-				PCIBDF:    fmt.Sprintf("0000:%02x:00.0", i+1),
+				PCIBDF:    fmt.Sprintf("%04x:%02x:%02x.0", domain, (i/32)+1, i%32),
 				NUMANode:  i % 2,
 				NetworkID: i,
 			}
@@ -126,9 +134,14 @@ func BuildWholeCardInventory(
 			vuuid = uuidFormatter(uid)
 		}
 
-		bdf := slot.PCIBDF
+		bdf := strings.ToLower(strings.TrimSpace(slot.PCIBDF))
 		if bdf == "" {
-			bdf = fmt.Sprintf("0000:%02x:00.0", i+1)
+			gh := sha256.Sum256([]byte(node.NodeName + "|" + group.Name))
+			domain := (uint16(gh[0])<<8 | uint16(gh[1])) & 0x0fff
+			if domain == 0 {
+				domain = 1
+			}
+			bdf = fmt.Sprintf("%04x:%02x:%02x.0", domain, (i/32)+1, i%32)
 		}
 
 		devices = append(devices, model.DeviceSpec{
@@ -170,10 +183,11 @@ func BuildWholeCardInventory(
 	}, nil
 }
 
-// KmockOwnedWholeCardResource returns the first kmockgpu-owned whole-card resource name in the group's OwnershipPlan.
+// KmockOwnedWholeCardResource returns the first kmockgpu-owned Device Plugin whole-card resource name
+// in the group's OwnershipPlan. Resources governed by DRA or EngineNone are strictly excluded (P0-07 / E16).
 func KmockOwnedWholeCardResource(group v1alpha1.AcceleratorGroupSpec, fallback string) (string, bool) {
 	for _, r := range group.OwnershipPlan.Resources {
-		if r.Publisher == ownership.PublisherKmockGPU {
+		if ownership.IsDevicePluginResource(r) {
 			// Skip virtual memory/core suffixes when finding the primary resource.
 			if strings.HasSuffix(r.ResourceName, "-memory") ||
 				strings.HasSuffix(r.ResourceName, "-core") ||

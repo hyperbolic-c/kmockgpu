@@ -22,9 +22,11 @@ func (a *NodeAgent) RegisterHAMiCodec(groupName string, codec vendors.HAMiCodec)
 	if a.cfg.ClusterStore != nil {
 		if parser, ok := codec.(ledger.PendingParser); ok {
 			coord = ledger.NewTxCoordinator(a.cfg.NodeName, a.cfg.RunRoot+"/allocations", a.cfg.ClusterStore, a.wal, a.walReplay, parser)
-			// P0-07 & P1-13: Validate canonical DeviceUID, exact vendor ownership, health & quota BEFORE consuming Pod annotations!
+			// P0-07, P1-13 & P1-19: Validate canonical DeviceUID, exact group/DP ownership (never DRA!),
+			// vendor ownership, health & quota BEFORE consuming Pod annotations!
+			targetGroup := groupName
 			coord.SetPreCommitValidator(func(entries []model.AllocationEntry) ([]model.AllocationEntry, error) {
-				return a.validatePendingHAMiEntries(entries)
+				return a.validatePendingHAMiEntries(targetGroup, entries)
 			})
 			a.txCoordsByRes[parser.PrimaryResourceName()] = coord
 			for _, sec := range parser.SecondaryResourceNames() {
@@ -40,11 +42,16 @@ func (a *NodeAgent) RegisterHAMiCodec(groupName string, codec vendors.HAMiCodec)
 	}
 }
 
-// validatePendingHAMiEntries canonicalizes VendorUUID -> DeviceUID, verifies exact vendor ownership,
-// and checks FaultEngine health + quota availability BEFORE TxCoordinator touches Pod annotations (P0-07, P1-13).
-func (a *NodeAgent) validatePendingHAMiEntries(entries []model.AllocationEntry) ([]model.AllocationEntry, error) {
+// validatePendingHAMiEntries canonicalizes VendorUUID -> DeviceUID, verifies exact group + DP ownership
+// (P1-19: blocks HAMi annotations from targeting DRA-owned devices even of the same vendor!),
+// and checks FaultEngine health + quota availability BEFORE TxCoordinator touches Pod annotations.
+func (a *NodeAgent) validatePendingHAMiEntries(groupName string, entries []model.AllocationEntry) ([]model.AllocationEntry, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+
+	if a.isDRAGroupLocked(groupName) {
+		return nil, fmt.Errorf("group %q is governed by DRA: refusing HAMi allocation (E16)", groupName)
+	}
 
 	out := make([]model.AllocationEntry, 0, len(entries))
 	pendingMem := make(map[string]uint64, len(entries))
@@ -60,6 +67,14 @@ func (a *NodeAgent) validatePendingHAMiEntries(entries []model.AllocationEntry) 
 		}
 		if !ok {
 			return nil, fmt.Errorf("device %q/%q not found in node inventory", e.DeviceUID, e.VendorUUID)
+		}
+		// P1-19: Strictly bind device to this HAMi group (when registered by group name) AND
+		// ALWAYS verify the resolved device is NOT owned by a DRA group!
+		if _, isKnownGroup := a.inventories[groupName]; isKnownGroup && dev.Identity.GroupName != groupName {
+			return nil, fmt.Errorf("group mismatch: device %q belongs to group %q, not HAMi group %q (E16)", dev.Identity.UID, dev.Identity.GroupName, groupName)
+		}
+		if a.isDRAGroupLocked(dev.Identity.GroupName) {
+			return nil, fmt.Errorf("device %q is owned by DRA group %q: refusing HAMi allocation (E16)", dev.Identity.UID, dev.Identity.GroupName)
 		}
 		// P1-13: Strictly enforce vendor match so a forged annotation can never cross vendor boundaries!
 		if e.Vendor != "" && dev.Identity.Vendor != e.Vendor {

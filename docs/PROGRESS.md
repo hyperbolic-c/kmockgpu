@@ -16,7 +16,7 @@
 | **Phase 1B** | NVIDIA & Ascend HAMi `v2.11.1` 完整四阶段 Codec、WAL 事务协调器、`FaultEngine` 逐卡故障核算、3 态内核日志（默认 `simulated`）、显式遥测覆写 | ✅ 完成 | ✅ 全部闭环 | `INTEGRATION_PASS`（真 HAMi 调度器联调 `NATIVE_UNVERIFIED`） | [phase1-report.md](phase1-report.md) |
 | **Phase 1C** | 锁定版 NVIDIA Mokka (`12eb12e`) 最小严格隔离补丁、只读 `EmptyView`/`AllocationView`/`ManagementView`、`kmockgpu-nri` 常驻插件、同节点混部 | ✅ 完成 | ✅ 全部闭环 | `INTEGRATION_PASS` + Mokka `.so` CI 实编 `PASS`（真 containerd NRI `NATIVE_UNVERIFIED`） | [phase1-report.md](phase1-report.md) |
 | **Phase 2** | MetaX（整卡 + sGPU）& KunlunXin（整卡 + vXPU）生产级 Codec 与从属资源注册、统一多厂商 L2 硬件渲染、Multi-Source `AllocWatch`、Agent 签名 CDI `E15`、多厂商 NRI、C11 `libkmock_client.a` + Ascend `libdcmi.so`（MindCluster 11 符号）+ `libmockfs.so`、Dockerfile/Helm 生产全接线、`E11` | ✅ 完成 | ✅ **10 P0 / 15 P1 / 6 P2 全部整改并 CI 全绿** | `INTEGRATION_PASS`（C `.so` `dlopen` 实测 + Docker 镜像内 Shim 校验 `PASS`；原生上游组件黑盒联调 `NATIVE_UNVERIFIED`） | [phase2-report.md](phase2-report.md) / [compatibility-matrix.md](compatibility-matrix.md) |
-| **Phase 3** | 集群级 CRD 控制器（`MockAcceleratorProfile` / `MockNodePool` / `MockFaultPolicy`）、完整 K8s DRA（`ResourceSlice` + `NodePrepareResources` + `E16` 互斥校验）、`kmock-capture` 自动化保真回归、KWOK 分片数据面评估 | ⏳ 待启动 | — | `NOT_STARTED` | 见 [architecture.md](architecture.md) §7 |
+| **Phase 3** | 集群级 CRD 控制器（`MockAcceleratorProfile` / `MockNodePool` / `MockFaultPolicy` + Lease 选主 + 持久化 Checkpoint + Agent 同步）、完整 K8s DRA（`ResourceSlice` + `NodePrepareResources` / `NodeUnprepareResources` + 请求级隔离 CDI + NRI 消费侧 `E15` 校验 + `E16` 互斥）、`kmock-capture` 四步取证与 `kmockctl diff`、KWOK HRW 分片评估 | ✅ 完成 | ✅ **15 P0 / 23 P1 / 12 P2 全部闭环** | `INTEGRATION_PASS`（真实 `dra/v1` + `pluginregistration/v1` UDS gRPC、Controller 持久化/并发/故障意图闭环、4 步 Capture 回归及 Codex 专项回归全部 `-race` 通过；真集群 kubelet DRA / CRD 准入 E2E `NATIVE_UNVERIFIED`） | [phase3-report.md](phase3-report.md) / [phase3-kwok-evaluation.md](phase3-kwok-evaluation.md) |
 
 ---
 
@@ -41,7 +41,7 @@
 | **E13** | 4×32 GiB / 8×80 GiB 高显存最坏态 `proto.Size()` 预算 | Phase 1A/2 | `INTEGRATION_PASS` | `tests/phase0`（`P0-T07`）、`tests/phase1a`、7 份预设 Profile CI 校验 |
 | **E14** | 未启 NRI 节点 L1 正常、启用 L2 明确拒绝（无 Webhook 伪装） | Phase 1A/1B | `UNIT_PASS` / K3s 真集群 `UNVERIFIED` | `tests/phase1a`、`tests/phase1b` |
 | **E15** | CDI 缺失/过期/篡改/Epoch 漂移/硬件 Revision 漂移 Fail-Closed | Phase 2 | `INTEGRATION_PASS` | `tests/phase2` + Agent HMAC 防篡改回归（`codex_phase2_regression_test.go`） |
-| **E16** | 同卡池同时配置 DRA 与 Device Plugin 互斥拒绝 | Phase 3 | `PLANNED` | 待 Phase 3 DRA 实施 |
+| **E16** | 同卡池同时配置 DRA 与 Device Plugin 互斥拒绝 | Phase 3 | `INTEGRATION_PASS`（含省略引擎/大小写 BDF/运行时交集校验/外部插件隔离回归） | `tests/phase3/phase3_gates_test.go`、`tests/remediation/codex_phase3_regression_test.go`、`pkg/ownership/plan.go`、`api/v1alpha1/profile.go` |
 | **E17** | 卸载 `kmockgpu` DaemonSet 无残留 Socket/标签/注解/CDI | Phase 1A/2 | **`E2E_PASS`**（单节点 Kind） | Kind CI `helm uninstall` + `pre-delete` Hook 校验通过 |
 | **E18** | 多节点 `simulated` 故障日志零污染宿主机内核日志 | Phase 1B | `INTEGRATION_PASS` | `tests/phase1b` |
 
@@ -56,15 +56,13 @@
 | 2026-12-19 | `627ae80` -> `7db6687` | 修复 Mokka 相对输出路径、Linux inode 复用检测、新增 Helm `pre-delete` 卸载排空 Hook 解决 E17 RBAC 抢删竞态 | [Run #50453352805](https://github.com/hyperbolic-c/kmockgpu/actions/runs/50453352805) 4/4 PASS |
 | 2026-12-19 | `5b0fab1` | 完成 Phase 2 主体实现（MetaX/KunlunXin Codec、统一 L2 硬件底座、AllocWatch、CDI E15、C Shims `libdcmi.so`/`libmockfs.so`、E11、CI C Shim Job） | [Run #50455463008](https://github.com/hyperbolic-c/kmockgpu/actions/runs/50455463008) 5/5 PASS |
 | 2026-12-20 | `1154650` -> `9944af6` | 完成 Codex Phase 2 深度评审全部 **10 P0 / 15 P1 / 6 P2** 整改（全链路生产接线、RFC 6902 Patch-only RBAC、env-locked C Shim + 递归下降 JSON 解析 + MindCluster 11 符号、Agent HMAC CDI、Ticket TTL + PreCommitValidator、二级资源注册、Dockerfile/Helm 交付） | [Run #50582176462](https://github.com/hyperbolic-c/kmockgpu/actions/runs/50582176462) **5/5 PASS** |
+| 2026-12-20 | `working-tree` | 完成 Phase 3 主体实现与 Codex (`gpt-6.3-astra`) 深度审查全部 **15 P0 / 23 P1 / 12 P2** 整改（Controller-Agent ConfigMap/FaultIntent 生产闭环、Lease 选主与持久化 Checkpoint、DRA 多驱动/多请求隔离与并发事务、NRI 消费侧 E15 校验、ResourceSlice VAP、`E16` 省略引擎/BDF/运行时防线、单遍边界感知脱敏与严格 Golden/Diff 校验、KWOK 规模公式修复） | 本地 `go test -race ./tests/...` **7/7 PASS** |
 
 ---
 
 ## 4. 当前待推进事项（Next Steps）
 
-1. **可选复审与真原生组件 E2E**：
-   - 在 CI 中新增 **HAMi `v2.11.1` 真调度器 L1-B E2E**、**containerd NRI 真运行时 L2 E2E** 与 **K3s `E14` E2E**，将 `NATIVE_UNVERIFIED` 项升级为真集群 `E2E_PASS`；
+1. **Phase 3 深度评审与真集群原生组件 E2E**：
+   - 对 Phase 3 新增代码（CRD 控制器、DRA gRPC 插件、`kmock-capture`、KWOK 分片评估）进行深度代码评审；
+   - 在 CI 中新增 **HAMi `v2.11.1` 真调度器 L1-B E2E**、**containerd NRI 真运行时 L2 E2E**、**Kubernetes DRA 真 `ResourceClaim` E2E**、**CRD 控制器真集群 E2E** 与 **K3s `E14` E2E**，将 `NATIVE_UNVERIFIED` 项升级为真集群 `E2E_PASS`；
    - 获取 MetaX `mxsml.h` 与 KunlunXin `xpuml.h` 官方头文件（[acquisition-checklist.md](vendors/acquisition-checklist.md)）后，将两者的 L2 Shim 从 Grade `[D]` 升级至 Grade `[B]` 并放开 Schema 门禁。
-2. **Phase 3 规划**：
-   - 集群级 CRD 控制器（`MockAcceleratorProfile` / `MockNodePool` / `MockFaultPolicy`）；
-   - 完整 K8s DRA 契约（`ResourceSlice` + `NodePrepareResources` / `NodeUnprepareResources` + CDI 交付 + `E16` 互斥校验）；
-   - `kmock-capture` 四步真机取证与自动化保真回归流水线。

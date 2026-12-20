@@ -55,7 +55,13 @@ spec:
           args:
             - "--cluster-mode=true"
             - "--watch-pods={{ .Values.rbac.l1bHAMiEnabled }}"
+            - "--enable-dra={{ .Values.dra.enabled }}"
+            {{- if .Values.controller.enabled }}
+            - "--controller-managed=true"
+            - "--profile-namespace={{ .Release.Namespace }}"
+            {{- else }}
             - "--profile=/etc/kmockgpu/{{ .Values.profile.fileName }}"
+            {{- end }}
             - "--run-root={{ .Values.paths.runRoot }}"
             - "--state-root={{ .Values.paths.stateRoot }}"
             - "--hw-root={{ .Values.paths.hwRoot }}"
@@ -66,6 +72,10 @@ spec:
             - "--cdi-dir={{ .Values.paths.cdiDir }}"
             - "--mokka-driver-root={{ .Values.paths.mokkaDriverRoot }}"
             - "--nri-sock={{ .Values.nri.socketPath }}"
+            {{- if .Values.dra.enabled }}
+            - "--dra-plugin-root={{ .Values.dra.pluginRoot }}"
+            - "--dra-reg-dir={{ .Values.dra.regDir }}"
+            {{- end }}
             - "--metrics-addr=:{{ .Values.metrics.port }}"
           env:
             - name: NODE_NAME
@@ -76,9 +86,11 @@ spec:
             - name: metrics
               containerPort: {{ .Values.metrics.port }}
           volumeMounts:
+            {{- if not .Values.controller.enabled }}
             - name: profile
               mountPath: /etc/kmockgpu
               readOnly: true
+            {{- end }}
             - name: run-root
               mountPath: {{ .Values.paths.runRoot }}
             - name: state-root
@@ -101,6 +113,12 @@ spec:
             - name: nri-sock
               mountPath: /var/run/nri
               readOnly: true
+            {{- end }}
+            {{- if .Values.dra.enabled }}
+            - name: dra-plugins
+              mountPath: {{ .Values.dra.pluginRoot }}
+            - name: dra-reg
+              mountPath: {{ .Values.dra.regDir }}
             {{- end }}
         {{- if .Values.nri.enabled }}
         - name: nri
@@ -148,9 +166,11 @@ spec:
               readOnly: true
         {{- end }}
       volumes:
+        {{- if not .Values.controller.enabled }}
         - name: profile
           configMap:
             name: {{ .Values.profile.configMapName }}
+        {{- end }}
         - name: whitelist
           configMap:
             name: {{ .Release.Name }}-management-whitelist
@@ -191,4 +211,14 @@ spec:
           hostPath:
             path: /var/run/nri
             type: Directory
+        {{- end }}
+        {{- if .Values.dra.enabled }}
+        - name: dra-plugins
+          hostPath:
+            path: {{ .Values.dra.pluginRoot }}
+            type: DirectoryOrCreate
+        - name: dra-reg
+          hostPath:
+            path: {{ .Values.dra.regDir }}
+            type: DirectoryOrCreate
         {{- end }}

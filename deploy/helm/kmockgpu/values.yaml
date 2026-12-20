@@ -43,6 +43,19 @@ nri:
   socketPath: /var/run/nri/nri.sock
   sharingRoute: path-b-hami-core # path-b-hami-core | path-a-restricted-config
 
+# Phase 3: Kubernetes Dynamic Resource Allocation (DRA) support (ResourceSlice + NodePrepareResources + CDI).
+dra:
+  enabled: false
+  pluginRoot: /var/lib/kubelet/plugins
+  regDir: /var/lib/kubelet/plugins_registry
+
+# Phase 3: Cluster-level CRD controller (MockAcceleratorProfile / MockNodePool / MockFaultPolicy).
+controller:
+  enabled: false
+  replicas: 1
+  syncPeriod: 10s
+  healthzPort: 8081
+
 managementWhitelist:
   - namespace: gpu-operator
     serviceAccount: nvidia-dcgm-exporter

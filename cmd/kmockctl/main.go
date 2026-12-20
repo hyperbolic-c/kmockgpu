@@ -8,6 +8,7 @@ import (
 
 	"github.com/hyperbolic-c/kmockgpu/api/v1alpha1"
 	"github.com/hyperbolic-c/kmockgpu/pkg/agent"
+	"github.com/hyperbolic-c/kmockgpu/pkg/capture"
 	"github.com/hyperbolic-c/kmockgpu/pkg/fault"
 	"github.com/hyperbolic-c/kmockgpu/pkg/inject"
 	"github.com/hyperbolic-c/kmockgpu/pkg/l1"
@@ -33,6 +34,8 @@ func main() {
 		runExplain(args)
 	case "fault":
 		runFault(args)
+	case "diff":
+		runDiff(args)
 	default:
 		fmt.Fprintf(os.Stderr, "unknown subcommand %q\n", sub)
 		usage()
@@ -41,7 +44,100 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "Usage: kmockctl <doctor|validate|explain|fault> [flags]")
+	fmt.Fprintln(os.Stderr, "Usage: kmockctl <doctor|validate|explain|fault|diff> [flags]")
+}
+
+func runDiff(args []string) {
+	fs := flag.NewFlagSet("diff", flag.ExitOnError)
+	goldenPath := fs.String("golden", "", "Path to GoldenSnapshot JSON")
+	candidatePath := fs.String("candidate", "", "Path to candidate CaptureBundle JSON")
+	profilePath := fs.String("profile", "", "Optional MockNodeProfile YAML to synthesize a candidate CaptureBundle directly")
+	nodeName := fs.String("node", "node-local", "Node name when synthesizing candidate from --profile")
+	_ = fs.Parse(args)
+	if fs.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "unexpected positional arguments: %v\n", fs.Args())
+		os.Exit(2)
+	}
+	if *goldenPath == "" || (*candidatePath == "" && *profilePath == "") || (*candidatePath != "" && *profilePath != "") {
+		fmt.Fprintln(os.Stderr, "Usage: kmockctl diff --golden <golden.json> (--candidate <bundle.json> | --profile <profile.yaml>)")
+		os.Exit(2)
+	}
+	rawGolden, err := os.ReadFile(*goldenPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "read golden %s: %v\n", *goldenPath, err)
+		os.Exit(1)
+	}
+	var golden capture.GoldenSnapshot
+	if err := json.Unmarshal(rawGolden, &golden); err != nil {
+		fmt.Fprintf(os.Stderr, "parse golden: %v\n", err)
+		os.Exit(1)
+	}
+
+	var cand *capture.CaptureBundle
+	if *candidatePath != "" {
+		rawCand, err := os.ReadFile(*candidatePath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "read candidate %s: %v\n", *candidatePath, err)
+			os.Exit(1)
+		}
+		var b capture.CaptureBundle
+		if err := json.Unmarshal(rawCand, &b); err != nil {
+			fmt.Fprintf(os.Stderr, "parse candidate: %v\n", err)
+			os.Exit(1)
+		}
+		cand = &b
+	} else {
+		prof, err := v1alpha1.LoadProfile(*profilePath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "load profile: %v\n", err)
+			os.Exit(1)
+		}
+		reg := defaults.NewDefaultRegistry()
+		view := model.ImmutableView{
+			NodeName:     *nodeName,
+			Revision:     1,
+			Groups:       make(map[string]model.Inventory),
+			DevicesByUID: make(map[string]model.DeviceSpec),
+		}
+		for _, g := range prof.Spec.AcceleratorGroups {
+			vp, ok := reg.Get(g.Vendor)
+			if !ok {
+				fmt.Fprintf(os.Stderr, "unknown vendor %q\n", g.Vendor)
+				os.Exit(1)
+			}
+			inv, err := vp.BuildInventory(model.NodeMeta{NodeName: *nodeName}, g, nil)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "build inventory: %v\n", err)
+				os.Exit(1)
+			}
+			view.Groups[g.Name] = inv
+			for _, d := range inv.Devices {
+				view.DevicesByUID[d.Identity.UID] = d
+			}
+		}
+		var metricsProviders []model.MetricsProvider
+		for _, v := range reg.All() {
+			if mp, ok := v.(model.MetricsProvider); ok {
+				metricsProviders = append(metricsProviders, mp)
+			}
+		}
+		exp := l1.NewUnifiedExporter(metricsProviders...)
+		exp.UpdateView(view)
+		metricsText, err := exp.RenderMetrics()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "render metrics: %v\n", err)
+			os.Exit(1)
+		}
+		cand = capture.CaptureFromAgentView(view, metricsText, nil, nil)
+	}
+
+	report := capture.Diff(&golden, cand)
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(report)
+	if !report.Passed {
+		os.Exit(1)
+	}
 }
 
 func runFault(args []string) {

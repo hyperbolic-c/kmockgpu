@@ -14,6 +14,7 @@ import (
 
 	"github.com/hyperbolic-c/kmockgpu/api/v1alpha1"
 	"github.com/hyperbolic-c/kmockgpu/pkg/agent"
+	"github.com/hyperbolic-c/kmockgpu/pkg/dra"
 	"github.com/hyperbolic-c/kmockgpu/pkg/inject"
 	"github.com/hyperbolic-c/kmockgpu/pkg/kube"
 	"github.com/hyperbolic-c/kmockgpu/pkg/l1"
@@ -21,43 +22,51 @@ import (
 	"github.com/hyperbolic-c/kmockgpu/pkg/state"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
 )
 
 func main() {
 	var (
-		profilePath      = flag.String("profile", "", "Path to MockNodeProfile YAML file")
-		nodeName         = flag.String("node-name", "", "Kubernetes node name (defaults to NODE_NAME env or hostname)")
-		kubeconfig       = flag.String("kubeconfig", "", "Optional kubeconfig path (defaults to in-cluster config when --cluster-mode=true)")
-		clusterMode      = flag.Bool("cluster-mode", true, "Connect to real Kubernetes API Server & kubelet Registration gRPC (set false only for standalone local dev)")
-		watchPods        = flag.Bool("watch-pods", false, "Start Pod Informer for L1-B HAMi allocation coordination (requires pods get/list/watch/patch RBAC)")
-		runRoot          = flag.String("run-root", "/run/kmockgpu", "Runtime UDS/snapshot root directory")
-		stateRoot        = flag.String("state-root", "/var/lib/kmockgpu/state", "Persistent WAL and inventory ID state root")
-		dpDir            = flag.String("dp-dir", "/var/lib/kubelet/device-plugins", "Device plugin socket directory")
-		kubeletSock      = flag.String("kubelet-sock", "/var/lib/kubelet/device-plugins/kubelet.sock", "kubelet registration socket path")
-		nriSock          = flag.String("nri-sock", "/var/run/nri/nri.sock", "containerd NRI socket path for capability probing")
-		cdiDir           = flag.String("cdi-dir", "/var/run/cdi", "CDI specification output directory for L2")
-		hwRoot           = flag.String("hw-root", "/var/lib/kmockgpu/hw", "Unified multi-vendor L2 hardware surface root")
-		shimRoot         = flag.String("shim-root", "/var/lib/kmockgpu/shims", "Host-staged vendor C shim root (libdcmi.so, libmockfs.so)")
-		podResourcesSock = flag.String("podresources-sock", "/var/lib/kubelet/pod-resources/kubelet.sock", "kubelet PodResources v1 socket path for AllocWatch")
-		mokkaDriverRoot  = flag.String("mokka-driver-root", "/var/lib/kmockgpu/mokka/driver", "Staged Mokka read-only driver root")
-		metricsAddr      = flag.String("metrics-addr", ":9400", "Unified L1 Exporter HTTP listen address")
-		uninstallTimeout = flag.Duration("uninstall-timeout", 10*time.Second, "Bounded timeout for graceful Revoke -> Discard uninstall")
-		preDeleteDrain   = flag.Bool("pre-delete-drain", false, "Helm pre-delete hook mode: delete agent DaemonSet and wait for pods to finish graceful uninstall while RBAC/VAP remain active")
-		drainNamespace   = flag.String("namespace", "", "Namespace of the kmockgpu-agent DaemonSet (used with --pre-delete-drain)")
-		drainDaemonSet   = flag.String("daemonset", "kmockgpu-agent", "DaemonSet name to drain (used with --pre-delete-drain)")
-		drainPodSelector = flag.String("pod-selector", "app.kubernetes.io/name=kmockgpu-agent", "Pod label selector to wait on during --pre-delete-drain")
+		profilePath       = flag.String("profile", "", "Path to MockNodeProfile YAML file (static mode)")
+		controllerManaged = flag.Bool("controller-managed", false, "Load per-node MockNodeProfile & fault intents from kmockgpu-controller ConfigMaps (Codex P0-01/P0-02)")
+		profileNamespace  = flag.String("profile-namespace", "kmockgpu-system", "Namespace containing controller-managed profile & fault-intent ConfigMaps")
+		profileWait       = flag.Duration("profile-wait", 2*time.Minute, "Max wait duration for controller-rendered per-node ConfigMap on startup")
+		nodeName          = flag.String("node-name", "", "Kubernetes node name (defaults to NODE_NAME env or hostname)")
+		kubeconfig        = flag.String("kubeconfig", "", "Optional kubeconfig path (defaults to in-cluster config when --cluster-mode=true)")
+		clusterMode       = flag.Bool("cluster-mode", true, "Connect to real Kubernetes API Server & kubelet Registration gRPC (set false only for standalone local dev)")
+		watchPods         = flag.Bool("watch-pods", false, "Start Pod Informer for L1-B HAMi allocation coordination (requires pods get/list/watch/patch RBAC)")
+		enableDRA         = flag.Bool("enable-dra", false, "Explicitly enable Kubernetes DRA ResourceSlice & DRAPluginServer capability (Codex P2-03)")
+		runRoot           = flag.String("run-root", "/run/kmockgpu", "Runtime UDS/snapshot root directory")
+		stateRoot         = flag.String("state-root", "/var/lib/kmockgpu/state", "Persistent WAL and inventory ID state root")
+		dpDir             = flag.String("dp-dir", "/var/lib/kubelet/device-plugins", "Device plugin socket directory")
+		kubeletSock       = flag.String("kubelet-sock", "/var/lib/kubelet/device-plugins/kubelet.sock", "kubelet registration socket path")
+		draPluginRoot     = flag.String("dra-plugin-root", "/var/lib/kubelet/plugins", "kubelet DRA plugin socket root directory")
+		draRegDir         = flag.String("dra-reg-dir", "/var/lib/kubelet/plugins_registry", "kubelet DRA plugin registration socket directory")
+		nriSock           = flag.String("nri-sock", "/var/run/nri/nri.sock", "containerd NRI socket path for capability probing")
+		cdiDir            = flag.String("cdi-dir", "/var/run/cdi", "CDI specification output directory for L2/DRA")
+		hwRoot            = flag.String("hw-root", "/var/lib/kmockgpu/hw", "Unified multi-vendor L2 hardware surface root")
+		shimRoot          = flag.String("shim-root", "/var/lib/kmockgpu/shims", "Host-staged vendor C shim root (libdcmi.so, libmockfs.so)")
+		podResourcesSock  = flag.String("podresources-sock", "/var/lib/kubelet/pod-resources/kubelet.sock", "kubelet PodResources v1 socket path for AllocWatch")
+		mokkaDriverRoot   = flag.String("mokka-driver-root", "/var/lib/kmockgpu/mokka/driver", "Staged Mokka read-only driver root")
+		metricsAddr       = flag.String("metrics-addr", ":9400", "Unified L1 Exporter HTTP listen address")
+		uninstallTimeout  = flag.Duration("uninstall-timeout", 10*time.Second, "Bounded timeout for graceful Revoke -> Discard uninstall")
+		preDeleteDrain    = flag.Bool("pre-delete-drain", false, "Helm pre-delete hook mode: scale down controller (if enabled), delete agent DaemonSet and wait for clean uninstall")
+		drainNamespace    = flag.String("namespace", "", "Namespace of the kmockgpu-agent DaemonSet (used with --pre-delete-drain)")
+		drainDaemonSet    = flag.String("daemonset", "kmockgpu-agent", "DaemonSet name to drain (used with --pre-delete-drain)")
+		drainController   = flag.String("controller-deployment", "", "Optional controller Deployment to scale down BEFORE draining agent DaemonSet (Codex P2-05)")
+		drainPodSelector  = flag.String("pod-selector", "app.kubernetes.io/name=kmockgpu-agent", "Pod label selector to wait on during --pre-delete-drain")
 	)
 	flag.Parse()
 
 	if *preDeleteDrain {
-		if err := runPreDeleteDrain(context.Background(), *kubeconfig, *drainNamespace, *drainDaemonSet, *drainPodSelector, *uninstallTimeout); err != nil {
+		if err := runPreDeleteDrain(context.Background(), *kubeconfig, *drainNamespace, *drainController, *drainDaemonSet, *drainPodSelector, *uninstallTimeout); err != nil {
 			log.Fatalf("pre-delete drain failed: %v", err)
 		}
 		return
 	}
 
-	if *profilePath == "" {
-		log.Fatal("--profile is required")
+	if !*controllerManaged && *profilePath == "" {
+		log.Fatal("--profile is required (or enable --controller-managed=true)")
 	}
 	if *nodeName == "" {
 		*nodeName = os.Getenv("NODE_NAME")
@@ -67,20 +76,49 @@ func main() {
 		*nodeName = h
 	}
 
-	prof, err := v1alpha1.LoadProfile(*profilePath)
-	if err != nil {
-		log.Fatalf("load profile: %v", err)
-	}
-
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	var (
+		prof      *v1alpha1.MockNodeProfile
+		err       error
+		clientset kubernetes.Interface
+		kubeStore *kube.KubeClusterStore
+		nodeAgent *agent.NodeAgent
+	)
+	if *clusterMode {
+		cs, cerr := kube.NewClientset(*kubeconfig)
+		if cerr != nil {
+			log.Fatalf("connect kubernetes api server: %v", cerr)
+		}
+		clientset = cs
+	}
+
+	if *controllerManaged {
+		if clientset == nil {
+			log.Fatal("--controller-managed=true requires --cluster-mode=true")
+		}
+		prof, err = agent.LoadProfileFromControllerConfigMap(ctx, clientset, *profileNamespace, *nodeName, *profileWait)
+		if err != nil {
+			log.Fatalf("load controller-managed profile for node %s: %v", *nodeName, err)
+		}
+	} else {
+		prof, err = v1alpha1.LoadProfile(*profilePath)
+		if err != nil {
+			log.Fatalf("load profile: %v", err)
+		}
+	}
+
+	draFlag := *enableDRA
 	agentCfg := agent.Config{
 		NodeName:              *nodeName,
 		RunRoot:               *runRoot,
 		StateRoot:             *stateRoot,
 		DevicePluginDir:       *dpDir,
 		KubeletSockPath:       *kubeletSock,
+		DRAPluginRoot:         *draPluginRoot,
+		DRARegDir:             *draRegDir,
+		DRAEnabled:            &draFlag,
 		CDISpecDir:            *cdiDir,
 		HardwareRoot:          *hwRoot,
 		ShimRoot:              *shimRoot,
@@ -90,18 +128,17 @@ func main() {
 		RequireClusterClients: *clusterMode,
 	}
 
-	var kubeStore *kube.KubeClusterStore
-	var nodeAgent *agent.NodeAgent
-
 	// P0-01 / P0-03 / P1-02: Wire real Kubernetes Client, Pod Informer, Node Metadata Client,
-	// external plugin discovery, and real kubelet v1beta1 gRPC RegistrationClient in cluster mode!
+	// external plugin discovery, DRA ResourceSlice/Claim stores, and real kubelet v1beta1 gRPC RegistrationClient!
 	if *clusterMode {
-		cs, err := kube.NewClientset(*kubeconfig)
-		if err != nil {
-			log.Fatalf("connect kubernetes api server: %v", err)
-		}
-		agentCfg.MetadataClient = kube.NewNodeMetadataClient(cs)
+		agentCfg.MetadataClient = kube.NewNodeMetadataClient(clientset)
 		agentCfg.Registrar = &l1.GRPCKubeletRegistrar{KubeletSockPath: *kubeletSock}
+		sliceStore := dra.NewKubeSliceStore(clientset)
+		if nodeObj, nerr := clientset.CoreV1().Nodes().Get(ctx, *nodeName, metav1.GetOptions{}); nerr == nil {
+			sliceStore.SetNodeUID(nodeObj.UID)
+		}
+		agentCfg.DRASliceStore = sliceStore
+		agentCfg.DRAClaimStore = dra.NewKubeClaimStore(clientset)
 
 		kmockOwned := make(map[string]bool)
 		for _, g := range prof.Spec.AcceleratorGroups {
@@ -111,7 +148,7 @@ func main() {
 				}
 			}
 		}
-		agentCfg.ObservedExternal = kube.DiscoverExternalPlugins(ctx, *dpDir, cs, *nodeName, kmockOwned)
+		agentCfg.ObservedExternal = kube.DiscoverExternalPlugins(ctx, *dpDir, clientset, *nodeName, kmockOwned)
 
 		// Start Pod Informer ONLY when --watch-pods=true or a group enables HAMi L1-B (§6.1 least-privilege RBAC).
 		needPods := *watchPods
@@ -122,7 +159,7 @@ func main() {
 			}
 		}
 		if needPods {
-			kubeStore = kube.NewKubeClusterStore(cs, *nodeName, func(podUID string) {
+			kubeStore = kube.NewKubeClusterStore(clientset, *nodeName, func(podUID string) {
 				if nodeAgent != nil {
 					if rerr := nodeAgent.ReleasePod(podUID); rerr != nil {
 						log.Printf("release deleted pod %s error: %v", podUID, rerr)
@@ -229,6 +266,16 @@ func main() {
 				if rerr := nodeAgent.RenewCDISpecs(); rerr != nil {
 					log.Printf("WARNING: renew CDI specs failed: %v", rerr)
 				}
+				// P1-12: Periodically renew active DRA claim CDI specs before TTL expiry!
+				if rerr := nodeAgent.RenewDRAClaimCDISpecs(time.Now().UTC()); rerr != nil {
+					log.Printf("WARNING: renew DRA claim CDI specs failed: %v", rerr)
+				}
+				// P0-02: Reconcile controller-dispatched fault-intent ConfigMaps & write real acknowledgements!
+				if *controllerManaged && clientset != nil {
+					if ferr := nodeAgent.SyncFaultIntentsFromConfigMap(ctx, clientset, *profileNamespace); ferr != nil {
+						log.Printf("WARNING: sync controller fault intents failed: %v", ferr)
+					}
+				}
 			}
 		}
 	}()
@@ -273,10 +320,10 @@ func main() {
 	log.Println("kmockgpu-agent cleanly uninstalled.")
 }
 
-// runPreDeleteDrain runs inside a Helm pre-delete hook BEFORE Helm tears down RBAC & VAP (E17, P2-02, P2-03):
-// records target DaemonSet UID & Pod statuses, deletes the DaemonSet with UID precondition, waits for all
-// agent Pods to terminate, and detects non-zero/crashed agent exits rather than blindly claiming clean uninstall!
-func runPreDeleteDrain(ctx context.Context, kubeconfig, namespace, daemonSetName, podSelector string, timeout time.Duration) error {
+// runPreDeleteDrain runs inside a Helm pre-delete hook BEFORE Helm tears down RBAC & VAP (E17, P2-02, P2-03, P2-05):
+// scales down controller Deployment first (if configured), then deletes DaemonSet with UID precondition,
+// waits for all agent Pods to terminate, and detects non-zero/crashed agent exits!
+func runPreDeleteDrain(ctx context.Context, kubeconfig, namespace, controllerDeploy, daemonSetName, podSelector string, timeout time.Duration) error {
 	if namespace == "" {
 		return errors.New("--namespace is required for --pre-delete-drain")
 	}
@@ -289,6 +336,15 @@ func runPreDeleteDrain(ctx context.Context, kubeconfig, namespace, daemonSetName
 	}
 	drainCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+
+	// P2-05: Quiesce & delete controller Deployment BEFORE draining agent DaemonSet so controller cannot
+	// recreate ConfigMaps or fault intents while agents are shutting down!
+	if controllerDeploy != "" {
+		if err := cs.AppsV1().Deployments(namespace).Delete(drainCtx, controllerDeploy, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("delete controller deployment %s/%s: %w", namespace, controllerDeploy, err)
+		}
+		log.Printf("pre-delete drain: deleted controller deployment %s/%s", namespace, controllerDeploy)
+	}
 
 	// P2-03: Fetch target DaemonSet UID for safe delete precondition (prevents deleting an unrelated release's DS!).
 	var delOpts metav1.DeleteOptions

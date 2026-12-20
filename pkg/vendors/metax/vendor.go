@@ -94,7 +94,7 @@ func (p *Plugin) BuildResources(view model.ImmutableView) ([]model.ResourceSpec,
 		}
 		ownedRes := make(map[string]bool)
 		for _, r := range group.OwnershipPlan.Resources {
-			if r.Publisher == ownership.PublisherKmockGPU {
+			if ownership.IsDevicePluginResource(r) {
 				ownedRes[r.ResourceName] = true
 			}
 		}

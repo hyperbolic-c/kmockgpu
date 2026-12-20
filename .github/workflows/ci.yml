@@ -95,6 +95,27 @@ jobs:
           echo "$rendered" | grep -q 'resources: \["pods"\]'
           echo "$rendered" | grep -q "kmockgpu-nri"
 
+      - name: Verify Phase 3 DRA + CRD Controller template rendering & least-privilege RBAC
+        run: |
+          rendered="$(helm template kmockgpu deploy/helm/kmockgpu -n kmockgpu-ci \
+            --set dra.enabled=true \
+            --set controller.enabled=true)"
+          echo "$rendered" | grep -q 'resources: \["resourceslices"\]'
+          echo "$rendered" | grep -q "kmockgpu-agent-dra-slice-scope-kmockgpu-ci"
+          echo "$rendered" | grep -q "kmockgpu-controller"
+          echo "$rendered" | grep -q "mockacceleratorprofiles"
+          echo "$rendered" | grep -q 'resources: \["leases"\]'
+          echo "$rendered" | grep -q -- "--controller-managed=true"
+          echo "$rendered" | grep -q -- "--enable-dra=true"
+          # Verify rbac.create=false emits zero controller RBAC objects (P1-10).
+          no_rbac="$(helm template kmockgpu deploy/helm/kmockgpu -n kmockgpu-ci \
+            --set rbac.create=false \
+            --set controller.enabled=true)"
+          if echo "$no_rbac" | grep -q "kind: ClusterRole"; then
+            echo "ERROR: rbac.create=false must not emit ClusterRole for controller or agent"
+            exit 1
+          fi
+
   mokka-patch-and-strict-build:
     name: Pinned Mokka (12eb12e) Patch & Strict NVML Build
     runs-on: ubuntu-latest

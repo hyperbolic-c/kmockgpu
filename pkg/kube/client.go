@@ -8,8 +8,8 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 )
 
-// NewClientset builds a real Kubernetes Clientset using kubeconfig (if provided) or in-cluster ServiceAccount config (P0-03).
-func NewClientset(kubeconfigPath string) (kubernetes.Interface, error) {
+// NewRESTConfig builds a Kubernetes rest.Config using kubeconfig (if provided) or in-cluster ServiceAccount config.
+func NewRESTConfig(kubeconfigPath string) (*rest.Config, error) {
 	var (
 		cfg *rest.Config
 		err error
@@ -21,6 +21,15 @@ func NewClientset(kubeconfigPath string) (kubernetes.Interface, error) {
 	}
 	if err != nil {
 		return nil, fmt.Errorf("build kubernetes rest config: %w", err)
+	}
+	return cfg, nil
+}
+
+// NewClientset builds a real Kubernetes Clientset using kubeconfig (if provided) or in-cluster ServiceAccount config (P0-03).
+func NewClientset(kubeconfigPath string) (kubernetes.Interface, error) {
+	cfg, err := NewRESTConfig(kubeconfigPath)
+	if err != nil {
+		return nil, err
 	}
 	cs, err := kubernetes.NewForConfig(cfg)
 	if err != nil {

@@ -3,6 +3,7 @@ package ownership
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/hyperbolic-c/kmockgpu/pkg/model"
 )
@@ -90,6 +91,28 @@ type ActiveAllocationState struct {
 	CurrentFidelity FidelityLevel
 }
 
+// EffectiveAllocationEngine normalizes an omitted allocationEngine on an active resource
+// to EngineDevicePlugin so omitting allocationEngine can NEVER bypass E16 (Codex P0-07).
+func EffectiveAllocationEngine(res ResourceOwnership) AllocationEngine {
+	if res.Publisher == PublisherDisabled {
+		return EngineNone
+	}
+	if res.AllocationEngine == "" {
+		return EngineDevicePlugin
+	}
+	return res.AllocationEngine
+}
+
+// IsDevicePluginResource returns true iff res is actively published by kmockgpu via kubelet Device Plugin.
+func IsDevicePluginResource(res ResourceOwnership) bool {
+	return res.Publisher == PublisherKmockGPU && EffectiveAllocationEngine(res) == EngineDevicePlugin
+}
+
+// IsDRAResource returns true iff res is actively published by kmockgpu via Kubernetes DRA.
+func IsDRAResource(res ResourceOwnership) bool {
+	return res.Publisher == PublisherKmockGPU && EffectiveAllocationEngine(res) == EngineDRA
+}
+
 // ValidateNodeOwnership enforces all §2.2 hard invariants fail-closed.
 func ValidateNodeOwnership(
 	groups []AcceleratorGroupConfig,
@@ -151,10 +174,20 @@ func ValidateNodeOwnership(
 					errs = append(errs, fmt.Errorf("resource %q publisher conflict: group %q wants kmockgpu, but external plugin %q (socket=%q) already owns it",
 						res.ResourceName, g.Name, ext.Source, ext.SocketName))
 				}
+				// P1-19: Also detect vendor-level external DP plugins competing with kmockgpu DRA on the same vendor!
+				if EffectiveAllocationEngine(res) == EngineDRA {
+					for _, ext := range observedExternal {
+						if externalResourceMatchesVendor(ext.ResourceName, g.Vendor) {
+							errs = append(errs, fmt.Errorf("E16 external conflict: DRA group %q (%s) conflicts with observable external plugin %q publishing %q",
+								g.Name, g.Vendor, ext.Source, ext.ResourceName))
+						}
+					}
+				}
 			}
 
-			if res.AllocationEngine != "" && res.AllocationEngine != EngineNone {
-				groupEngines[res.AllocationEngine] = struct{}{}
+			effEng := EffectiveAllocationEngine(res)
+			if effEng != EngineNone {
+				groupEngines[effEng] = struct{}{}
 			}
 		}
 
@@ -183,13 +216,14 @@ func ValidateNodeOwnership(
 			}
 		}
 		for _, bdf := range g.PCIBDFs {
-			if bdf == "" {
+			canon := strings.ToLower(strings.TrimSpace(bdf))
+			if canon == "" {
 				continue
 			}
-			if prevGroup, exists := bdfGroups[bdf]; exists {
-				errs = append(errs, fmt.Errorf("PCI BDF %q overlaps between groups %q and %q", bdf, prevGroup, g.Name))
+			if prevGroup, exists := bdfGroups[canon]; exists {
+				errs = append(errs, fmt.Errorf("PCI BDF %q overlaps between groups %q and %q", canon, prevGroup, g.Name))
 			} else {
-				bdfGroups[bdf] = g.Name
+				bdfGroups[canon] = g.Name
 			}
 		}
 
@@ -211,6 +245,22 @@ func ValidateNodeOwnership(
 	}
 
 	return errors.Join(errs...)
+}
+
+func externalResourceMatchesVendor(resourceName string, vendor model.VendorID) bool {
+	rn := strings.ToLower(resourceName)
+	switch vendor {
+	case model.VendorNVIDIA:
+		return strings.HasPrefix(rn, "nvidia.com/")
+	case model.VendorAscend:
+		return strings.HasPrefix(rn, "huawei.com/")
+	case model.VendorMetaX:
+		return strings.HasPrefix(rn, "metax-tech.com/")
+	case model.VendorKunlunXin:
+		return strings.HasPrefix(rn, "kunlunxin.com/") || strings.HasPrefix(rn, "baidu.com/")
+	default:
+		return false
+	}
 }
 
 func plansEqual(a, b OwnershipPlan) bool {

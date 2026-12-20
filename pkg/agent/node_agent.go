@@ -7,10 +7,12 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/hyperbolic-c/kmockgpu/api/v1alpha1"
+	"github.com/hyperbolic-c/kmockgpu/pkg/dra"
 	"github.com/hyperbolic-c/kmockgpu/pkg/fault"
 	"github.com/hyperbolic-c/kmockgpu/pkg/hw"
 	"github.com/hyperbolic-c/kmockgpu/pkg/inject"
@@ -103,6 +105,11 @@ type Config struct {
 	ManagementWhitelist   []security.ManagementWhitelistRule
 	SnapshotTTL           time.Duration
 	TicketTTL             time.Duration
+	DRAPluginRoot         string         // optional kubelet DRA plugin socket root (defaults to <RunRoot>/dra-plugins)
+	DRARegDir             string         // optional kubelet plugin registration socket dir (defaults to <RunRoot>/dra-reg)
+	DRASliceStore         dra.SliceStore // optional Kubernetes ResourceSlice publisher for DRA groups (Phase 3)
+	DRAClaimStore         dra.ClaimStore // optional Kubernetes ResourceClaim lookup for DRA NodePrepareResources
+	DRAEnabled            *bool          // optional explicit DRA runtime enablement gate (Codex P2-03)
 }
 
 // NodeAgent integrates Profile validation, Doctor capability checks, OwnershipPlan validation,
@@ -133,6 +140,7 @@ type NodeAgent struct {
 	hwTree           *hw.RenderedHardwareTree
 	cdiMgr           *cdi.Manager
 	l2Surf           *unifiedL2HardwareSurface
+	draSurf          *draSurface
 	doctorReport     inject.DoctorReport
 	inventories      map[string]model.Inventory
 	allocSets        map[string]*model.AllocationSet // setUID -> AllocationSet
@@ -210,6 +218,22 @@ func NewNodeAgent(cfg Config) (*NodeAgent, error) {
 				PhysicalComputeBP:      d.ComputeBasisPoints,
 				SchedulableComputeBP:   d.ComputeBasisPoints,
 			})
+		}
+	}
+
+	// P1-21: Verify post-inventory canonical PCI BDF uniqueness across all groups (covers auto-generated BDFs!).
+	seenResolvedBDF := make(map[string]string)
+	for gName, inv := range inventories {
+		for _, d := range inv.Devices {
+			bdf := strings.ToLower(strings.TrimSpace(d.Identity.EffectiveBDF))
+			if bdf == "" {
+				continue
+			}
+			if prev, exists := seenResolvedBDF[bdf]; exists && prev != gName {
+				_ = wal.Close()
+				return nil, fmt.Errorf("resolved PCI BDF %q overlaps between groups %q and %q", bdf, prev, gName)
+			}
+			seenResolvedBDF[bdf] = gName
 		}
 	}
 
@@ -309,9 +333,17 @@ func NewNodeAgent(cfg Config) (*NodeAgent, error) {
 		}
 	}
 
-	// Verify active allocation ownership protection when reloading Profile (P1-02).
+	// P1-20: Verify active allocation ownership protection against PERSISTED prior OwnershipCheckpoint
+	// (never comparing the newly loaded Profile against itself!).
+	cpPath := filepath.Join(cfg.StateRoot, "ownership-checkpoint.json")
+	priorCP, cpErr := loadOwnershipCheckpoint(cpPath)
+	if cpErr != nil {
+		uds.Shutdown()
+		_ = wal.Close()
+		return nil, fmt.Errorf("load ownership checkpoint: %w", cpErr)
+	}
 	if len(a.allocSets) > 0 {
-		activeStates := a.activeOwnershipStatesLocked()
+		activeStates := a.activeOwnershipStatesLocked(priorCP)
 		if err := ownership.ValidateNodeOwnership(cfg.Profile.OwnershipConfigs(cfg.NodeName), cfg.ObservedExternal, activeStates); err != nil {
 			uds.Shutdown()
 			_ = wal.Close()
@@ -350,6 +382,7 @@ func NewNodeAgent(cfg Config) (*NodeAgent, error) {
 	}
 	hasNVIDIAL2 := false
 	hasAnyL2 := false
+	hasAnyDRA := false
 	for _, g := range cfg.Profile.Spec.AcceleratorGroups {
 		if g.Fidelity == ownership.FidelityL2 && g.OwnershipPlan.HardwareSurfaces == ownership.PublisherKmockGPU {
 			hasAnyL2 = true
@@ -357,6 +390,15 @@ func NewNodeAgent(cfg Config) (*NodeAgent, error) {
 				hasNVIDIAL2 = true
 			}
 		}
+		if dra.GroupUsesDRA(g) {
+			hasAnyDRA = true
+		}
+	}
+	// P2-03: Explicit DRA capability flag gate prevents mismatched Helm/agent DRA startup!
+	if hasAnyDRA && cfg.DRAEnabled != nil && !*cfg.DRAEnabled {
+		uds.Shutdown()
+		_ = wal.Close()
+		return nil, errors.New("profile declares allocationEngine=dra but agent was started with --enable-dra=false (fail-closed)")
 	}
 	if hasAnyL2 {
 		hwRoot := cfg.HardwareRoot
@@ -408,7 +450,44 @@ func NewNodeAgent(cfg Config) (*NodeAgent, error) {
 		&hamiNodeRegSurface{agent: a},
 		&exporterSurface{agent: a},
 	)
+	if hasAnyDRA {
+		pluginRoot := cfg.DRAPluginRoot
+		if pluginRoot == "" {
+			pluginRoot = filepath.Join(cfg.RunRoot, "dra-plugins")
+		}
+		regDir := cfg.DRARegDir
+		if regDir == "" {
+			regDir = filepath.Join(cfg.RunRoot, "dra-reg")
+		}
+		cdiDir := cfg.CDISpecDir
+		if cdiDir == "" {
+			cdiDir = filepath.Join(cfg.RunRoot, "cdi")
+		}
+		ds := &draSurface{
+			agent:      a,
+			sliceStore: cfg.DRASliceStore,
+			claimStore: cfg.DRAClaimStore,
+			pluginRoot: pluginRoot,
+			regDir:     regDir,
+			cdiDir:     cdiDir,
+			keyPath:    filepath.Join(cfg.StateRoot, "cdi-trust.key"),
+		}
+		a.draSurf = ds
+		surfaces = append(surfaces, ds)
+	}
 	a.reconciler = NewReconciler(surfaces...)
+
+	// P1-18: If DRA was removed from profile after a prior crash, clean up orphaned DRA ResourceSlices!
+	if !hasAnyDRA && cfg.DRASliceStore != nil {
+		_ = cfg.DRASliceStore.DeleteNodeSlices(context.Background(), cfg.NodeName)
+	}
+
+	// Persist current ownership checkpoint for future active-allocation restart validation (P1-20).
+	if err := saveOwnershipCheckpoint(cpPath, cfg.Profile.Spec.AcceleratorGroups); err != nil {
+		uds.Shutdown()
+		_ = wal.Close()
+		return nil, fmt.Errorf("save ownership checkpoint: %w", err)
+	}
 
 	return a, nil
 }
@@ -727,11 +806,22 @@ func (a *NodeAgent) BindTicketByDevices(ctx context.Context, podUID, namespace, 
 	return err == nil, err
 }
 
-// LookupDevice implements ledger.DeviceLookup so MultiSourceAllocWatch resolves canonical DeviceSpecs (P0-01).
+// LookupDevice implements ledger.DeviceLookup & dra.NodeHooks so MultiSourceAllocWatch and DRA
+// resolve canonical DeviceSpecs with live FaultEngine health & bus presence synced!
 func (a *NodeAgent) LookupDevice(id string) (model.DeviceSpec, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.findDeviceLocked(id)
+	d, ok := a.findDeviceLocked(id)
+	if !ok {
+		return model.DeviceSpec{}, false
+	}
+	if fd, fOk := a.faultEngine.DeviceState(d.Identity.UID); fOk {
+		d.Healthy = fd.Healthy
+		d.BusPresent = fd.BusPresent
+	}
+	d.DriverInitFailed = a.faultEngine.DeviceDriverInitFailed(d.Identity.UID)
+	d.ActiveFaultCodes = a.faultEngine.ActiveFaultCodes(d.Identity.UID)
+	return d, true
 }
 
 // AllocWatch exposes the NodeAgent's wired MultiSourceAllocWatch instance (P0-01).
@@ -803,7 +893,7 @@ func (a *NodeAgent) ReleasePod(podUID string) error {
 	return errors.Join(errs...)
 }
 
-func (a *NodeAgent) activeOwnershipStatesLocked() map[string]ownership.ActiveAllocationState {
+func (a *NodeAgent) activeOwnershipStatesLocked(priorCP *OwnershipCheckpoint) map[string]ownership.ActiveAllocationState {
 	countsByGroup := make(map[string]int)
 	for _, s := range a.allocSets {
 		seenGroup := make(map[string]bool)
@@ -817,15 +907,32 @@ func (a *NodeAgent) activeOwnershipStatesLocked() map[string]ownership.ActiveAll
 	out := make(map[string]ownership.ActiveAllocationState, len(countsByGroup))
 	for _, g := range a.cfg.Profile.Spec.AcceleratorGroups {
 		if cnt := countsByGroup[g.Name]; cnt > 0 {
+			curPlan := g.OwnershipPlan
+			curFid := g.Fidelity
+			if priorCP != nil {
+				if rec, ok := priorCP.Groups[g.Name]; ok {
+					curPlan = rec.OwnershipPlan
+					curFid = rec.Fidelity
+				}
+			}
 			out[g.Name] = ownership.ActiveAllocationState{
 				GroupName:       g.Name,
 				ActiveSetCount:  cnt,
-				CurrentPlan:     g.OwnershipPlan,
-				CurrentFidelity: g.Fidelity,
+				CurrentPlan:     curPlan,
+				CurrentFidelity: curFid,
 			}
 		}
 	}
 	return out
+}
+
+func (a *NodeAgent) isDRAGroupLocked(groupName string) bool {
+	for _, g := range a.cfg.Profile.Spec.AcceleratorGroups {
+		if g.Name == groupName {
+			return dra.GroupUsesDRA(g)
+		}
+	}
+	return false
 }
 
 // Uninstall gracefully executes Revoke -> Discard with bounded timeout, removing sockets,
@@ -852,9 +959,10 @@ func (a *NodeAgent) entryAlreadyPresent(set *model.AllocationSet, resName, devID
 }
 
 func (a *NodeAgent) findDeviceLocked(devID string) (model.DeviceSpec, bool) {
+	lowerID := strings.ToLower(devID)
 	for _, inv := range a.inventories {
 		for _, d := range inv.Devices {
-			if d.Identity.UID == devID || d.Identity.VendorUUID == devID {
+			if d.Identity.UID == devID || d.Identity.VendorUUID == devID || strings.ToLower(d.Identity.UID) == lowerID {
 				return d, true
 			}
 		}
@@ -1010,6 +1118,18 @@ func (d *dpSurface) Name() string        { return "device_plugin" }
 func (d *dpSurface) Stage() SurfaceStage { return StagePublish }
 func (d *dpSurface) Apply(ctx context.Context, view model.ImmutableView) error {
 	var specs []model.ResourceSpec
+	// P0-07: Compute DRA-owned DeviceUID set so runtime DP publication can NEVER intersect DRA devices!
+	draDevUIDs := make(map[string]bool)
+	for _, g := range d.agent.cfg.Profile.Spec.AcceleratorGroups {
+		if !dra.GroupUsesDRA(g) {
+			continue
+		}
+		if inv, ok := view.Groups[g.Name]; ok {
+			for _, dev := range inv.Devices {
+				draDevUIDs[dev.Identity.UID] = true
+			}
+		}
+	}
 	for _, v := range d.agent.registry.All() {
 		rp, ok := v.(model.ResourceProvider)
 		if !ok {
@@ -1018,6 +1138,14 @@ func (d *dpSurface) Apply(ctx context.Context, view model.ImmutableView) error {
 		resSpecs, err := rp.BuildResources(view)
 		if err != nil {
 			return err
+		}
+		for _, rs := range resSpecs {
+			for _, rd := range rs.Devices {
+				if draDevUIDs[rd.OwnerDeviceUID] {
+					return fmt.Errorf("E16 runtime intersection violation: Device Plugin resource %q attempted to publish DRA-owned device %q",
+						rs.ResourceName, rd.OwnerDeviceUID)
+				}
+			}
 		}
 		specs = append(specs, resSpecs...)
 	}

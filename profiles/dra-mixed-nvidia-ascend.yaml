@@ -1,0 +1,94 @@
+apiVersion: kmockgpu.io/v1alpha1
+kind: MockNodeProfile
+metadata:
+  name: dra-mixed-nvidia-ascend
+spec:
+  randomSeed: 20261220
+  kernelLog:
+    mode: simulated
+    hostWriteAuthorized: false
+  nodeTopology:
+    numaNodes:
+      - id: 0
+        cpuList: "0-31"
+        memoryBytes: 274877906944
+      - id: 1
+        cpuList: "32-63"
+        memoryBytes: 274877906944
+    pciRootComplexes:
+      - id: "pci0000:00"
+        numaNode: 0
+      - id: "pci0000:80"
+        numaNode: 1
+  acceleratorGroups:
+    # Pool 1: NVIDIA H100 governed exclusively by Kubernetes DRA (ResourceSlice + NodePrepareResources + CDI)
+    - name: nvidia-dra-pool
+      vendor: nvidia
+      fidelity: l1
+      ownershipPlan:
+        resources:
+          - resourceName: "gpu.nvidia.kmockgpu.io"
+            publisher: kmockgpu
+            allocationEngine: dra
+        metricsPublisher: kmockgpu
+        hardwareSurfaces: disabled
+      model: "NVIDIA H100 80GB HBM3"
+      driverVersion: "550.163.01"
+      count: 2
+      slots:
+        - slotKey: "gpu-0"
+          pciBDF: "0000:01:00.0"
+          numaNode: 0
+          networkID: 0
+        - slotKey: "gpu-1"
+          pciBDF: "0000:02:00.0"
+          numaNode: 0
+          networkID: 1
+      resources:
+        physical:
+          memoryBytes: 85899345920
+          smCount: 132
+          powerLimitMilliWatts: 700000
+        allocatable:
+          memoryBytes: 85899345920
+          computeBasisPoints: 10000
+      dra:
+        driverName: "gpu.nvidia.kmockgpu.io"
+        deviceClass: "nvidia-h100"
+        maxDevicesPerSlice: 128
+        extraAttributes:
+          architecture: "hopper"
+          interconnect: "nvlink4"
+
+    # Pool 2: Disjoint Ascend 910B4 governed by kubelet Device Plugin (proves E16 disjoint coexistence!)
+    - name: ascend-dp-pool
+      vendor: ascend
+      fidelity: l1
+      ownershipPlan:
+        resources:
+          - resourceName: "huawei.com/Ascend910B4"
+            publisher: kmockgpu
+            allocationEngine: device-plugin
+        metricsPublisher: kmockgpu
+        hardwareSurfaces: disabled
+      model: "Ascend910B4"
+      driverVersion: "24.1.rc2"
+      count: 2
+      slots:
+        - slotKey: "npu-0"
+          pciBDF: "0000:81:00.0"
+          numaNode: 1
+          networkID: 2
+        - slotKey: "npu-1"
+          pciBDF: "0000:82:00.0"
+          numaNode: 1
+          networkID: 3
+      resources:
+        physical:
+          memoryBytes: 34359738368
+          aiCores: 20
+          aiCPUs: 7
+          powerLimitMilliWatts: 350000
+        allocatable:
+          memoryBytes: 34359738368
+          computeBasisPoints: 10000

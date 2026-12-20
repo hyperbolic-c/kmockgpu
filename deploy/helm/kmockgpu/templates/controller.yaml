@@ -1,0 +1,124 @@
+{{- if .Values.controller.enabled }}
+{{- if .Values.rbac.create }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kmockgpu-controller
+  namespace: {{ .Release.Namespace }}
+---
+# Least-privilege ClusterRole (Codex P1-10): ONLY kmockgpu.io CRDs + read-only Node discovery (ZERO Node patch / cluster-wide ConfigMap writes!).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kmockgpu-controller-{{ .Release.Namespace }}
+rules:
+  - apiGroups: ["kmockgpu.io"]
+    resources: ["mockacceleratorprofiles", "mocknodepools", "mockfaultpolicies"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["kmockgpu.io"]
+    resources: ["mocknodepools/status", "mockfaultpolicies/status"]
+    verbs: ["get", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kmockgpu-controller-{{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kmockgpu-controller-{{ .Release.Namespace }}
+subjects:
+  - kind: ServiceAccount
+    name: kmockgpu-controller
+    namespace: {{ .Release.Namespace }}
+---
+# Strictly namespaced Role for per-node profile/fault-intent ConfigMaps + Lease leader election (Codex P1-04 & P1-10).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kmockgpu-controller
+  namespace: {{ .Release.Namespace }}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch", "create", "update", "delete"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch", "create", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kmockgpu-controller
+  namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: kmockgpu-controller
+subjects:
+  - kind: ServiceAccount
+    name: kmockgpu-controller
+    namespace: {{ .Release.Namespace }}
+{{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kmockgpu-controller
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: kmockgpu-controller
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  replicas: {{ .Values.controller.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kmockgpu-controller
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kmockgpu-controller
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      serviceAccountName: kmockgpu-controller
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+      containers:
+        - name: controller
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          command: ["/usr/local/bin/kmockgpu-controller"]
+          args:
+            - "--namespace={{ .Release.Namespace }}"
+            - "--release-name={{ .Release.Name }}"
+            - "--sync-period={{ .Values.controller.syncPeriod }}"
+            - "--healthz-addr=:{{ .Values.controller.healthzPort }}"
+            - "--leader-elect=true"
+            - "--cleanup-on-exit=true"
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          ports:
+            - name: healthz
+              containerPort: {{ .Values.controller.healthzPort }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: healthz
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: healthz
+{{- end }}

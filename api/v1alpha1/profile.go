@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
+	"strings"
 
 	"github.com/hyperbolic-c/kmockgpu/pkg/fault"
 	"github.com/hyperbolic-c/kmockgpu/pkg/hw"
@@ -15,8 +17,18 @@ import (
 )
 
 const (
-	APIVersion  = "kmockgpu.io/v1alpha1"
-	KindProfile = "MockNodeProfile"
+	APIVersion        = "kmockgpu.io/v1alpha1"
+	KindProfile       = "MockNodeProfile"
+	MaxGroupCardCount = 1024 // P1-06: bound validation loops against unbounded count DoS
+)
+
+var (
+	dns1123SubdomainRe = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`)
+	draQualifiedAttrRe = regexp.MustCompile(`^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$`)
+	reservedDRAAttrs   = map[string]bool{
+		"vendor": true, "model": true, "driverVersion": true, "groupName": true,
+		"deviceUID": true, "vendorUUID": true, "pciBDF": true, "numaNode": true, "networkID": true,
+	}
 )
 
 // MockNodeProfile is the declarative hardware + ownership + scheduling specification for a node (§4.2).
@@ -29,10 +41,12 @@ type MockNodeProfile struct {
 
 // ObjectMeta carries standard Kubernetes-style metadata.
 type ObjectMeta struct {
-	Name        string            `json:"name" yaml:"name"`
-	Namespace   string            `json:"namespace,omitempty" yaml:"namespace,omitempty"`
-	Labels      map[string]string `json:"labels,omitempty" yaml:"labels,omitempty"`
-	Annotations map[string]string `json:"annotations,omitempty" yaml:"annotations,omitempty"`
+	Name            string            `json:"name" yaml:"name"`
+	Namespace       string            `json:"namespace,omitempty" yaml:"namespace,omitempty"`
+	UID             string            `json:"uid,omitempty" yaml:"uid,omitempty"`
+	ResourceVersion string            `json:"resourceVersion,omitempty" yaml:"resourceVersion,omitempty"`
+	Labels          map[string]string `json:"labels,omitempty" yaml:"labels,omitempty"`
+	Annotations     map[string]string `json:"annotations,omitempty" yaml:"annotations,omitempty"`
 }
 
 // NodeProfileSpec configures node topology, kernel log safety, and multi-vendor accelerator groups.
@@ -78,6 +92,7 @@ type AcceleratorGroupSpec struct {
 	Slots         []SlotSpec              `json:"slots,omitempty" yaml:"slots,omitempty"`
 	Resources     GroupResourcesSpec      `json:"resources" yaml:"resources"`
 	HAMi          *HAMiGroupSpec          `json:"hami,omitempty" yaml:"hami,omitempty"`
+	DRA           *DRAGroupSpec           `json:"dra,omitempty" yaml:"dra,omitempty"`
 	Extensions    map[string]any          `json:"extensions,omitempty" yaml:"extensions,omitempty"`
 }
 
@@ -134,6 +149,15 @@ type ConfigSourceRef struct {
 	Name      string `json:"name" yaml:"name"`
 }
 
+// DRAGroupSpec configures Kubernetes Dynamic Resource Allocation (DRA) for a group (Phase 3 / E16).
+type DRAGroupSpec struct {
+	DriverName         string            `json:"driverName,omitempty" yaml:"driverName,omitempty"`
+	PoolName           string            `json:"poolName,omitempty" yaml:"poolName,omitempty"`
+	DeviceClass        string            `json:"deviceClass,omitempty" yaml:"deviceClass,omitempty"`
+	ExtraAttributes    map[string]string `json:"extraAttributes,omitempty" yaml:"extraAttributes,omitempty"`
+	MaxDevicesPerSlice int               `json:"maxDevicesPerSlice,omitempty" yaml:"maxDevicesPerSlice,omitempty"`
+}
+
 // LoadProfile reads and validates a MockNodeProfile YAML file.
 func LoadProfile(path string) (*MockNodeProfile, error) {
 	raw, err := os.ReadFile(path)
@@ -179,6 +203,19 @@ func (p *MockNodeProfile) ApplyDefaults() {
 		}
 		if g.Resources.Registration.MemoryFactor == 0 {
 			g.Resources.Registration.MemoryFactor = 1
+		}
+		// P0-07: Explicitly default omitted allocationEngine on active resources to device-plugin.
+		for ri := range g.OwnershipPlan.Resources {
+			r := &g.OwnershipPlan.Resources[ri]
+			if r.Publisher != ownership.PublisherDisabled && r.AllocationEngine == "" {
+				r.AllocationEngine = ownership.EngineDevicePlugin
+			}
+		}
+		// P1-21: Canonicalize slot PCI BDFs to lowercase so case aliases cannot evade overlap checks.
+		for si := range g.Slots {
+			if g.Slots[si].PCIBDF != "" {
+				g.Slots[si].PCIBDF = strings.ToLower(strings.TrimSpace(g.Slots[si].PCIBDF))
+			}
 		}
 	}
 }
@@ -241,6 +278,7 @@ func (p *MockNodeProfile) Validate() error {
 		if g.Fidelity == ownership.FidelityL2 && g.Vendor != model.VendorNVIDIA && g.Vendor != model.VendorAscend {
 			errs = append(errs, fmt.Errorf("group %q requests fidelity=l2 for vendor %q, which remains gated on Grade-D SDK header acquisition (only nvidia and ascend L2 are Grade-B verified)", g.Name, g.Vendor))
 		}
+		hasDRA := false
 		for _, r := range g.OwnershipPlan.Resources {
 			switch r.Publisher {
 			case ownership.PublisherKmockGPU, ownership.PublisherExternal, ownership.PublisherDisabled:
@@ -249,8 +287,51 @@ func (p *MockNodeProfile) Validate() error {
 			}
 			switch r.AllocationEngine {
 			case "", ownership.EngineDevicePlugin, ownership.EngineDRA, ownership.EngineNone:
+				if r.AllocationEngine == ownership.EngineDRA {
+					hasDRA = true
+				}
 			default:
 				errs = append(errs, fmt.Errorf("group %q resource %q has invalid allocationEngine %q", g.Name, r.ResourceName, r.AllocationEngine))
+			}
+		}
+		if hasDRA && g.HAMi != nil && g.HAMi.Enabled {
+			errs = append(errs, fmt.Errorf("group %q enables both allocationEngine=dra and hami.enabled=true (E16: DRA and HAMi Device Plugin are mutually exclusive)", g.Name))
+		}
+		if g.DRA != nil && !hasDRA {
+			errs = append(errs, fmt.Errorf("group %q specifies spec.dra config without any resource using allocationEngine=dra", g.Name))
+		}
+		if g.DRA != nil && g.DRA.MaxDevicesPerSlice < 0 {
+			errs = append(errs, fmt.Errorf("group %q dra.maxDevicesPerSlice must be >= 0", g.Name))
+		}
+		if g.DRA != nil && g.DRA.MaxDevicesPerSlice > 128 {
+			errs = append(errs, fmt.Errorf("group %q dra.maxDevicesPerSlice (%d) exceeds Kubernetes ResourceSlice 128-device ceiling", g.Name, g.DRA.MaxDevicesPerSlice))
+		}
+		// P1-16: Strictly validate DRA driverName, poolName, extraAttributes & 32-entry combined K8s limit.
+		if g.DRA != nil {
+			if g.DRA.DriverName != "" {
+				if len(g.DRA.DriverName) > 63 || !dns1123SubdomainRe.MatchString(g.DRA.DriverName) {
+					errs = append(errs, fmt.Errorf("group %q dra.driverName %q must be a valid DNS-1123 subdomain (<=63 chars)", g.Name, g.DRA.DriverName))
+				}
+			}
+			if g.DRA.PoolName != "" {
+				if len(g.DRA.PoolName) > 63 || !dns1123SubdomainRe.MatchString(g.DRA.PoolName) {
+					errs = append(errs, fmt.Errorf("group %q dra.poolName %q must be a valid DNS-1123 subdomain (<=63 chars)", g.Name, g.DRA.PoolName))
+				}
+			}
+			// 9 built-in attributes + 2 built-in capacities = 11 entries; K8s caps combined attributes+capacities at 32.
+			if 11+len(g.DRA.ExtraAttributes) > 32 {
+				errs = append(errs, fmt.Errorf("group %q dra.extraAttributes (%d) + 11 built-in attributes/capacities exceeds Kubernetes 32-entry ResourceSlice limit", g.Name, len(g.DRA.ExtraAttributes)))
+			}
+			for ak, av := range g.DRA.ExtraAttributes {
+				if reservedDRAAttrs[ak] {
+					errs = append(errs, fmt.Errorf("group %q dra.extraAttributes cannot overwrite reserved built-in attribute %q", g.Name, ak))
+				}
+				if len(ak) == 0 || len(ak) > 63 || !draQualifiedAttrRe.MatchString(ak) {
+					errs = append(errs, fmt.Errorf("group %q dra.extraAttributes key %q is not a valid qualified attribute name", g.Name, ak))
+				}
+				if len(av) > 64 {
+					errs = append(errs, fmt.Errorf("group %q dra.extraAttributes[%q] length (%d) exceeds Kubernetes 64-byte string attribute limit", g.Name, ak, len(av)))
+				}
 			}
 		}
 		for _, a := range g.OwnershipPlan.Annotations {
@@ -285,6 +366,9 @@ func (p *MockNodeProfile) Validate() error {
 		if g.Count <= 0 {
 			errs = append(errs, fmt.Errorf("group %q count must be > 0, got %d", g.Name, g.Count))
 		}
+		if g.Count > MaxGroupCardCount {
+			errs = append(errs, fmt.Errorf("group %q count (%d) exceeds safety ceiling (%d)", g.Name, g.Count, MaxGroupCardCount))
+		}
 		if len(g.Slots) > 0 && len(g.Slots) != g.Count {
 			errs = append(errs, fmt.Errorf("group %q slots length (%d) must equal count (%d)", g.Name, len(g.Slots), g.Count))
 		}
@@ -300,10 +384,11 @@ func (p *MockNodeProfile) Validate() error {
 				seenSlot[slot.SlotKey] = true
 				devUIDs = append(devUIDs, model.ComputeDeviceUID(p.Metadata.Name, g.Name, slot.SlotKey, 0))
 				if slot.PCIBDF != "" {
-					if err := hw.ValidatePCIBDF(slot.PCIBDF); err != nil {
+					canonBDF := strings.ToLower(strings.TrimSpace(slot.PCIBDF))
+					if err := hw.ValidatePCIBDF(canonBDF); err != nil {
 						errs = append(errs, fmt.Errorf("group %q slot[%d]: %w", g.Name, idx, err))
 					} else {
-						bdfs = append(bdfs, slot.PCIBDF)
+						bdfs = append(bdfs, canonBDF)
 					}
 				}
 			}
@@ -356,7 +441,7 @@ func (p *MockNodeProfile) OwnershipConfigs(nodeName string) []ownership.Accelera
 			for _, slot := range g.Slots {
 				devUIDs = append(devUIDs, model.ComputeDeviceUID(nodeName, g.Name, slot.SlotKey, 0))
 				if slot.PCIBDF != "" {
-					bdfs = append(bdfs, slot.PCIBDF)
+					bdfs = append(bdfs, strings.ToLower(strings.TrimSpace(slot.PCIBDF)))
 				}
 			}
 		} else {

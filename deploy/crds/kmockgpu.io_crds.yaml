@@ -1,0 +1,407 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: mockacceleratorprofiles.kmockgpu.io
+spec:
+  group: kmockgpu.io
+  names:
+    kind: MockAcceleratorProfile
+    listKind: MockAcceleratorProfileList
+    plural: mockacceleratorprofiles
+    singular: mockacceleratorprofile
+    shortNames:
+      - maprof
+  scope: Cluster
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              required: ["acceleratorGroups"]
+              x-kubernetes-validations:
+                - rule: "!has(self.kernelLog) || !has(self.kernelLog.mode) || self.kernelLog.mode != 'host' || (has(self.kernelLog.hostWriteAuthorized) && self.kernelLog.hostWriteAuthorized == true)"
+                  message: "spec.kernelLog.mode=host requires explicit spec.kernelLog.hostWriteAuthorized=true"
+              properties:
+                randomSeed:
+                  type: integer
+                  format: int64
+                kernelLog:
+                  type: object
+                  properties:
+                    mode:
+                      type: string
+                      enum: ["disabled", "simulated", "host"]
+                    hostWriteAuthorized:
+                      type: boolean
+                nodeTopology:
+                  type: object
+                  properties:
+                    numaNodes:
+                      type: array
+                      items:
+                        type: object
+                        required: ["id"]
+                        properties:
+                          id:
+                            type: integer
+                          cpuList:
+                            type: string
+                          memoryBytes:
+                            type: integer
+                            format: int64
+                            minimum: 0
+                    pciRootComplexes:
+                      type: array
+                      items:
+                        type: object
+                        required: ["id", "numaNode"]
+                        properties:
+                          id:
+                            type: string
+                          numaNode:
+                            type: integer
+                acceleratorGroups:
+                  type: array
+                  minItems: 1
+                  maxItems: 64
+                  items:
+                    type: object
+                    required: ["name", "vendor", "model", "count", "ownershipPlan", "resources"]
+                    properties:
+                      name:
+                        type: string
+                        minLength: 1
+                      vendor:
+                        type: string
+                        enum: ["nvidia", "ascend", "metax", "kunlunxin"]
+                      fidelity:
+                        type: string
+                        enum: ["l1", "l2"]
+                      model:
+                        type: string
+                        minLength: 1
+                      driverVersion:
+                        type: string
+                      count:
+                        type: integer
+                        minimum: 1
+                        maximum: 1024
+                      slots:
+                        type: array
+                        items:
+                          type: object
+                          required: ["slotKey"]
+                          properties:
+                            slotKey:
+                              type: string
+                              minLength: 1
+                            pciBDF:
+                              type: string
+                            numaNode:
+                              type: integer
+                              minimum: 0
+                            networkID:
+                              type: integer
+                              minimum: 0
+                      ownershipPlan:
+                        type: object
+                        properties:
+                          metricsPublisher:
+                            type: string
+                            enum: ["kmockgpu", "external", "disabled"]
+                          hardwareSurfaces:
+                            type: string
+                            enum: ["kmockgpu", "disabled"]
+                          resources:
+                            type: array
+                            items:
+                              type: object
+                              required: ["resourceName", "publisher"]
+                              properties:
+                                resourceName:
+                                  type: string
+                                  minLength: 1
+                                publisher:
+                                  type: string
+                                  enum: ["kmockgpu", "external", "disabled"]
+                                allocationEngine:
+                                  type: string
+                                  enum: ["device-plugin", "dra", "none"]
+                          annotations:
+                            type: array
+                            items:
+                              type: object
+                              required: ["key", "role"]
+                              properties:
+                                key:
+                                  type: string
+                                  minLength: 1
+                                role:
+                                  type: string
+                                  enum: ["single-publisher", "protocol-coordinator", "read-only-observer", "external-publisher"]
+                      resources:
+                        type: object
+                        required: ["physical"]
+                        properties:
+                          physical:
+                            type: object
+                            required: ["memoryBytes"]
+                            properties:
+                              memoryBytes:
+                                type: integer
+                                format: int64
+                                minimum: 1
+                              aiCores:
+                                type: integer
+                              aiCPUs:
+                                type: integer
+                              smCount:
+                                type: integer
+                              powerLimitMilliWatts:
+                                type: integer
+                                format: int64
+                          allocatable:
+                            type: object
+                            properties:
+                              memoryBytes:
+                                type: integer
+                                format: int64
+                                minimum: 0
+                              computeBasisPoints:
+                                type: integer
+                                format: int64
+                                minimum: 0
+                          sharing:
+                            type: object
+                            properties:
+                              maxInstances:
+                                type: integer
+                                minimum: 0
+                          registration:
+                            type: object
+                            properties:
+                              memoryUnit:
+                                type: string
+                              memoryFactor:
+                                type: integer
+                                minimum: 1
+                              roundingPolicy:
+                                type: string
+                              maxListAndWatchBytes:
+                                type: integer
+                                minimum: 1
+                                maximum: 4194303
+                              includeTopology:
+                                type: boolean
+                      hami:
+                        type: object
+                        properties:
+                          enabled:
+                            type: boolean
+                          compatibilityVersion:
+                            type: string
+                            enum: ["v2.11.1", "v2.11.0", "v2.10.0"]
+                          allocationProtocol:
+                            type: string
+                          nodePartitionMode:
+                            type: string
+                          configSource:
+                            type: object
+                            properties:
+                              namespace:
+                                type: string
+                              name:
+                                type: string
+                      dra:
+                        type: object
+                        properties:
+                          driverName:
+                            type: string
+                            maxLength: 63
+                          poolName:
+                            type: string
+                            maxLength: 63
+                          deviceClass:
+                            type: string
+                          maxDevicesPerSlice:
+                            type: integer
+                            minimum: 1
+                            maximum: 128
+                          extraAttributes:
+                            type: object
+                            maxProperties: 21
+                            additionalProperties:
+                              type: string
+                              maxLength: 64
+                      extensions:
+                        type: object
+                        x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: mocknodepools.kmockgpu.io
+spec:
+  group: kmockgpu.io
+  names:
+    kind: MockNodePool
+    listKind: MockNodePoolList
+    plural: mocknodepools
+    singular: mocknodepool
+    shortNames:
+      - mnp
+  scope: Cluster
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Profile
+          type: string
+          jsonPath: .spec.profileRef
+        - name: Paused
+          type: boolean
+          jsonPath: .spec.paused
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              required: ["nodeSelector", "profileRef"]
+              x-kubernetes-validations:
+                - rule: "!has(self.kernelLog) || !has(self.kernelLog.mode) || self.kernelLog.mode != 'host' || (has(self.kernelLog.hostWriteAuthorized) && self.kernelLog.hostWriteAuthorized == true)"
+                  message: "spec.kernelLog.mode=host requires explicit spec.kernelLog.hostWriteAuthorized=true"
+              properties:
+                nodeSelector:
+                  type: object
+                  minProperties: 1
+                  additionalProperties:
+                    type: string
+                profileRef:
+                  type: string
+                  minLength: 1
+                paused:
+                  type: boolean
+                randomSeed:
+                  type: integer
+                  format: int64
+                kernelLog:
+                  type: object
+                  properties:
+                    mode:
+                      type: string
+                      enum: ["disabled", "simulated", "host"]
+                    hostWriteAuthorized:
+                      type: boolean
+            status:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: mockfaultpolicies.kmockgpu.io
+spec:
+  group: kmockgpu.io
+  names:
+    kind: MockFaultPolicy
+    listKind: MockFaultPolicyList
+    plural: mockfaultpolicies
+    singular: mockfaultpolicy
+    shortNames:
+      - mfp
+  scope: Cluster
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: FaultType
+          type: string
+          jsonPath: .spec.faultType
+        - name: Action
+          type: string
+          jsonPath: .spec.action
+        - name: Enabled
+          type: boolean
+          jsonPath: .spec.enabled
+        - name: Phase
+          type: string
+          jsonPath: .status.phase
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              required: ["faultType", "deviceSelector"]
+              x-kubernetes-validations:
+                - rule: "(has(self.nodeSelector) && size(self.nodeSelector) > 0) || (has(self.nodeNames) && size(self.nodeNames) > 0)"
+                  message: "spec.nodeSelector or spec.nodeNames must be non-empty (fail-closed anti-wildcard)"
+                - rule: "has(self.deviceSelector.vendor) || has(self.deviceSelector.groupName) || (has(self.deviceSelector.slotKeys) && size(self.deviceSelector.slotKeys) > 0) || has(self.deviceSelector.deviceUID)"
+                  message: "spec.deviceSelector must declare at least one targeting constraint"
+              properties:
+                enabled:
+                  type: boolean
+                nodeSelector:
+                  type: object
+                  additionalProperties:
+                    type: string
+                nodeNames:
+                  type: array
+                  items:
+                    type: string
+                    minLength: 1
+                deviceSelector:
+                  type: object
+                  properties:
+                    vendor:
+                      type: string
+                      enum: ["nvidia", "ascend", "metax", "kunlunxin"]
+                    groupName:
+                      type: string
+                      minLength: 1
+                    slotKeys:
+                      type: array
+                      items:
+                        type: string
+                        minLength: 1
+                    deviceUID:
+                      type: string
+                      minLength: 1
+                faultType:
+                  type: string
+                  enum:
+                    - device_lost
+                    - device_bus_absent
+                    - driver_init_fail
+                    - ecc_double_bit
+                    - page_retirement
+                    - contained_error
+                action:
+                  type: string
+                  enum: ["inject", "clear"]
+                duration:
+                  type: string
+                expiresAt:
+                  type: string
+                  format: date-time
+            status:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true
