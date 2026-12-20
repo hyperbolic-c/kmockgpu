@@ -107,15 +107,20 @@ int open(const char *pathname, int flags, ...) {
     return real_open(target, flags);
 }
 
+static const char *rewrite_path_abs(const char *path, char *out, size_t out_sz) {
+    if (!path || path[0] != '/') return path;
+    return rewrite_path(path, out, out_sz);
+}
+
 int openat(int dirfd, const char *pathname, int flags, ...) {
     pthread_once(&g_syms_once, resolve_real_syms);
     if (!real_openat) { errno = ENOSYS; return -1; }
 
     char rewritten[PATH_MAX];
     const char *target = pathname;
-    if (!is_write_open(flags) && pathname && pathname[0] == '/') {
+    if (!is_write_open(flags)) {
         g_reentry++;
-        target = rewrite_path(pathname, rewritten, sizeof(rewritten));
+        target = rewrite_path_abs(pathname, rewritten, sizeof(rewritten));
         g_reentry--;
     }
     if (needs_mode_arg(flags)) {
@@ -156,9 +161,9 @@ int openat64(int dirfd, const char *pathname, int flags, ...) {
 
     char rewritten[PATH_MAX];
     const char *target = pathname;
-    if (!is_write_open(flags) && pathname && pathname[0] == '/') {
+    if (!is_write_open(flags)) {
         g_reentry++;
-        target = rewrite_path(pathname, rewritten, sizeof(rewritten));
+        target = rewrite_path_abs(pathname, rewritten, sizeof(rewritten));
         g_reentry--;
     }
     if (needs_mode_arg(flags)) {
