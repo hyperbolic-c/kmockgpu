@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/hyperbolic-c/kmockgpu/pkg/model"
 )
@@ -15,16 +16,22 @@ type PodUIDResolver interface {
 	ResolvePodUID(namespace, podName string) (podUID string, active bool)
 }
 
+// PodCreationResolver optionally supplies the live Pod's CreationTimestamp so stale PodResources
+// observations from a deleted same-name Pod are never inherited by a recreated Pod (E08 / P1-14).
+type PodCreationResolver interface {
+	ResolvePodCreatedAt(podUID string) (time.Time, bool)
+}
+
 // DeviceLookup resolves a raw kubelet DeviceID / VendorUUID to its canonical DeviceSpec metadata.
 type DeviceLookup interface {
 	LookupDevice(id string) (model.DeviceSpec, bool)
 }
 
-// MultiSourceAllocWatch reconciles allocations from multiple authoritative sources on a node:
-//  1. Authoritative kmockgpu Ledger / HAMi TxCoordinator (highest precedence)
-//  2. kubelet PodResources v1 (for native third-party L2 Device Plugins like ascend-device-plugin / nvidia-device-plugin),
-//     strictly joined against PodUIDResolver so stale/deleted Pods never leak or forge identity!
-//  3. Native Pod allocation annotations (when observed directly via Pod Informer)
+// MultiSourceAllocWatch reconciles allocations from multiple authoritative sources on a node (P1-14):
+//  1. Authoritative kmockgpu Ledger / HAMi TxCoordinator (highest precedence + durable revocation tombstones)
+//  2. Native Pod allocation annotations (when observed directly via Pod Informer)
+//  3. kubelet PodResources v1 (for native third-party L2 Device Plugins), strictly joined against
+//     PodUIDResolver + monotonic ObservedAt + Pod CreationTimestamp (zero same-name inheritance!).
 type MultiSourceAllocWatch struct {
 	mu           sync.RWMutex
 	nodeName     string
@@ -34,6 +41,9 @@ type MultiSourceAllocWatch struct {
 	ledgerSets      map[string]*model.AllocationSet // key: podUID|containerName
 	podResourceSets map[string]*model.AllocationSet // key: podUID|containerName
 	annotationSets  map[string]*model.AllocationSet // key: podUID|containerName
+	revokedKeys     map[string]time.Time            // P1-14: durable tombstones preventing stale source resurrection!
+	revokedPods     map[string]time.Time            // P1-14: pod-level tombstones
+	lastPodResTime  time.Time                       // P1-14: monotonic watermark preventing out-of-order overwrite!
 	revision        uint64
 }
 
@@ -46,10 +56,14 @@ func NewMultiSourceAllocWatch(nodeName string, resolver PodUIDResolver, lookup D
 		ledgerSets:      make(map[string]*model.AllocationSet),
 		podResourceSets: make(map[string]*model.AllocationSet),
 		annotationSets:  make(map[string]*model.AllocationSet),
+		revokedKeys:     make(map[string]time.Time),
+		revokedPods:     make(map[string]time.Time),
 	}
 }
 
 // UpdateFromLedger records an authoritative AllocationSet from kmockgpu's Ledger/TxCoordinator.
+// On Revoked/Released/Failed, records a tombstone AND purges lower-precedence caches so revoked
+// authorizations can NEVER resurrect from lagging PodResources or stale annotations (P1-14 / R09)!
 func (w *MultiSourceAllocWatch) UpdateFromLedger(set *model.AllocationSet) {
 	if set == nil || set.PodUID == "" || set.ContainerName == "" {
 		return
@@ -59,46 +73,117 @@ func (w *MultiSourceAllocWatch) UpdateFromLedger(set *model.AllocationSet) {
 	key := allocWatchKey(set.PodUID, set.ContainerName)
 	if set.Phase == model.AllocationPhaseReleased || set.Phase == model.AllocationPhaseRevoked || set.Phase == model.AllocationPhaseFailed {
 		delete(w.ledgerSets, key)
+		delete(w.annotationSets, key)
+		delete(w.podResourceSets, key)
+		w.revokedKeys[key] = time.Now().UTC()
 		return
 	}
-	cp := cloneAllocSet(set)
-	w.ledgerSets[key] = cp
+	delete(w.revokedKeys, key)
+	w.ledgerSets[key] = cloneAllocSet(set)
+}
+
+type resolvedObs struct {
+	podUID        string
+	namespace     string
+	podName       string
+	containerName string
+	resourceName  string
+	deviceIDs     []string
+	observedAt    time.Time
 }
 
 // IngestPodResources reconciles a full kubelet PodResources v1 snapshot into AllocationSets.
-// Any observation whose (Namespace, PodName) cannot be resolved to an active PodUID via PodUIDResolver
-// is strictly skipped (fail-closed: never fabricates PodUID from PodName to prevent E08 same-name inheritance!).
+//   - Calls external PodUIDResolver OUTSIDE the write lock (P1-14)
+//   - Enforces monotonic ObservedAt ordering (older out-of-order snapshots rejected!)
+//   - Rejects observations older than a recreated same-name Pod's CreationTimestamp (E08)
+//   - Skips revoked containers/pods (tombstones prevent resurrection!)
+//   - Skips secondary memory/core extended resources so physical cards are never double-counted!
 func (w *MultiSourceAllocWatch) IngestPodResources(observations []AllocationObservation) (resolved int, skippedUnresolved int) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
+	var batchMaxTime time.Time
+	for _, obs := range observations {
+		if obs.ObservedAt.After(batchMaxTime) {
+			batchMaxTime = obs.ObservedAt
+		}
+	}
 
-	w.revision++
-	next := make(map[string]*model.AllocationSet)
+	// Resolve PodUIDs outside w.mu.Lock() to prevent lock-inversion with informer callbacks (P1-14).
+	resolver := w.uidResolver
+	lookup := w.deviceLookup
+	var creationRes PodCreationResolver
+	if cr, ok := resolver.(PodCreationResolver); ok {
+		creationRes = cr
+	}
 
+	preResolved := make([]resolvedObs, 0, len(observations))
 	for _, obs := range observations {
 		if obs.Namespace == "" || obs.PodName == "" || obs.ContainerName == "" || len(obs.DeviceIDs) == 0 {
 			continue
 		}
-		if w.uidResolver == nil {
+		if isSecondaryResource(obs.ResourceName) {
+			// Avoid double-counting full physical card capacity from secondary vcore/vmemory resources!
+			continue
+		}
+		if resolver == nil {
 			skippedUnresolved++
 			continue
 		}
-		podUID, active := w.uidResolver.ResolvePodUID(obs.Namespace, obs.PodName)
+		podUID, active := resolver.ResolvePodUID(obs.Namespace, obs.PodName)
 		if !active || podUID == "" {
 			skippedUnresolved++
 			continue
 		}
+		if creationRes != nil && !obs.ObservedAt.IsZero() {
+			if createdAt, ok := creationRes.ResolvePodCreatedAt(podUID); ok && obs.ObservedAt.Before(createdAt) {
+				// Stale observation from an earlier deleted Pod with the same name (E08 / P1-14)!
+				skippedUnresolved++
+				continue
+			}
+		}
+		preResolved = append(preResolved, resolvedObs{
+			podUID:        podUID,
+			namespace:     obs.Namespace,
+			podName:       obs.PodName,
+			containerName: obs.ContainerName,
+			resourceName:  obs.ResourceName,
+			deviceIDs:     append([]string(nil), obs.DeviceIDs...),
+			observedAt:    obs.ObservedAt,
+		})
+	}
 
-		key := allocWatchKey(podUID, obs.ContainerName)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	// P1-14: Reject out-of-order older PodResources snapshots!
+	if !batchMaxTime.IsZero() && !w.lastPodResTime.IsZero() && batchMaxTime.Before(w.lastPodResTime) {
+		return 0, len(observations)
+	}
+	if !batchMaxTime.IsZero() {
+		w.lastPodResTime = batchMaxTime
+	}
+
+	w.revision++
+	next := make(map[string]*model.AllocationSet)
+
+	for _, r := range preResolved {
+		key := allocWatchKey(r.podUID, r.containerName)
+		if _, deadPod := w.revokedPods[r.podUID]; deadPod {
+			skippedUnresolved++
+			continue
+		}
+		if _, deadKey := w.revokedKeys[key]; deadKey {
+			skippedUnresolved++
+			continue
+		}
+
 		set, exists := next[key]
 		if !exists {
 			set = &model.AllocationSet{
-				UID:           model.ComputeAllocationSetUID(podUID, obs.ContainerName, 1),
+				UID:           model.ComputeAllocationSetUID(r.podUID, r.containerName, 1),
 				NodeName:      w.nodeName,
-				PodUID:        podUID,
-				Namespace:     obs.Namespace,
-				PodName:       obs.PodName,
-				ContainerName: obs.ContainerName,
+				PodUID:        r.podUID,
+				Namespace:     r.namespace,
+				PodName:       r.podName,
+				ContainerName: r.containerName,
 				Generation:    1,
 				Phase:         model.AllocationPhaseRunning,
 				Revision:      w.revision,
@@ -106,28 +191,40 @@ func (w *MultiSourceAllocWatch) IngestPodResources(observations []AllocationObse
 			next[key] = set
 		}
 
-		for _, rawID := range obs.DeviceIDs {
-			entry := model.AllocationEntry{
-				ResourceName: obs.ResourceName,
-				DeviceUID:    rawID,
-				VendorUUID:   rawID,
-				Source:       model.AllocationSourcePodResources,
-			}
-			if w.deviceLookup != nil {
-				if dev, ok := w.deviceLookup.LookupDevice(rawID); ok {
-					entry.Vendor = dev.Identity.Vendor
-					entry.DeviceUID = dev.Identity.UID
-					entry.VendorUUID = dev.Identity.VendorUUID
-					entry.MemoryBytes = dev.AllocatableMemBytes
-					entry.ComputeBasisPoints = dev.ComputeBasisPoints
-				}
-			}
-			if entry.Vendor == "" {
-				entry.Vendor = inferVendorFromResource(obs.ResourceName)
-			}
-			set.Entries = append(set.Entries, entry)
+		seenDev := make(map[string]bool)
+		for _, e := range set.Entries {
+			seenDev[e.DeviceUID] = true
 		}
-		resolved++
+
+		for _, rawID := range r.deviceIDs {
+			if lookup == nil {
+				continue
+			}
+			dev, ok := lookup.LookupDevice(rawID)
+			if !ok {
+				// P1-14: Fail-closed on unknown device IDs (never fabricate vendor/memory from resource prefix!).
+				continue
+			}
+			if seenDev[dev.Identity.UID] {
+				continue
+			}
+			seenDev[dev.Identity.UID] = true
+			set.Entries = append(set.Entries, model.AllocationEntry{
+				Vendor:             dev.Identity.Vendor,
+				ResourceName:       r.resourceName,
+				DeviceUID:          dev.Identity.UID,
+				VendorUUID:         dev.Identity.VendorUUID,
+				MemoryBytes:        dev.AllocatableMemBytes,
+				ComputeBasisPoints: dev.ComputeBasisPoints,
+				Source:             model.AllocationSourcePodResources,
+			})
+		}
+		if len(set.Entries) > 0 {
+			resolved++
+		} else {
+			delete(next, key)
+			skippedUnresolved++
+		}
 	}
 
 	w.podResourceSets = next
@@ -142,6 +239,12 @@ func (w *MultiSourceAllocWatch) UpdateFromAnnotation(podUID, namespace, podName,
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	key := allocWatchKey(podUID, containerName)
+	if _, deadPod := w.revokedPods[podUID]; deadPod {
+		return
+	}
+	if _, deadKey := w.revokedKeys[key]; deadKey {
+		return
+	}
 	if len(entries) == 0 {
 		delete(w.annotationSets, key)
 		return
@@ -161,26 +264,37 @@ func (w *MultiSourceAllocWatch) UpdateFromAnnotation(podUID, namespace, podName,
 	}
 }
 
-// ForgetPod removes all cached observations for podUID across all sources when the Pod terminates.
+// ForgetPod records a pod-level tombstone and removes all cached observations across all sources (P1-14).
 func (w *MultiSourceAllocWatch) ForgetPod(podUID string) {
+	if podUID == "" {
+		return
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.revokedPods[podUID] = time.Now().UTC()
 	prefix := podUID + "|"
 	for _, m := range []map[string]*model.AllocationSet{w.ledgerSets, w.podResourceSets, w.annotationSets} {
 		for k := range m {
 			if strings.HasPrefix(k, prefix) {
 				delete(m, k)
+				w.revokedKeys[k] = time.Now().UTC()
 			}
 		}
 	}
 }
 
 // ResolveContainer returns the authoritative AllocationSet for (podUID, containerName)
-// honoring strict precedence: Ledger > Native Annotation > PodResources.
+// honoring tombstones AND strict precedence: Ledger > Native Annotation > PodResources (P1-14).
 func (w *MultiSourceAllocWatch) ResolveContainer(podUID, containerName string) (*model.AllocationSet, bool) {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
+	if _, deadPod := w.revokedPods[podUID]; deadPod {
+		return nil, false
+	}
 	key := allocWatchKey(podUID, containerName)
+	if _, deadKey := w.revokedKeys[key]; deadKey {
+		return nil, false
+	}
 	if s, ok := w.ledgerSets[key]; ok {
 		return cloneAllocSet(s), true
 	}
@@ -193,20 +307,26 @@ func (w *MultiSourceAllocWatch) ResolveContainer(podUID, containerName string) (
 	return nil, false
 }
 
-// MergedSnapshot returns all active container AllocationSets deduplicated by precedence.
+// MergedSnapshot returns all active non-revoked container AllocationSets deduplicated by precedence.
 func (w *MultiSourceAllocWatch) MergedSnapshot() []*model.AllocationSet {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
 
 	merged := make(map[string]*model.AllocationSet)
 	for k, s := range w.podResourceSets {
-		merged[k] = cloneAllocSet(s)
+		if _, dead := w.revokedKeys[k]; !dead {
+			merged[k] = cloneAllocSet(s)
+		}
 	}
 	for k, s := range w.annotationSets {
-		merged[k] = cloneAllocSet(s)
+		if _, dead := w.revokedKeys[k]; !dead {
+			merged[k] = cloneAllocSet(s)
+		}
 	}
 	for k, s := range w.ledgerSets {
-		merged[k] = cloneAllocSet(s)
+		if _, dead := w.revokedKeys[k]; !dead {
+			merged[k] = cloneAllocSet(s)
+		}
 	}
 
 	keys := make([]string, 0, len(merged))
@@ -231,17 +351,12 @@ func cloneAllocSet(s *model.AllocationSet) *model.AllocationSet {
 	return &cp
 }
 
-func inferVendorFromResource(res string) model.VendorID {
-	switch {
-	case strings.HasPrefix(res, "nvidia.com/"):
-		return model.VendorNVIDIA
-	case strings.HasPrefix(res, "huawei.com/"):
-		return model.VendorAscend
-	case strings.HasPrefix(res, "metax-tech.com/"):
-		return model.VendorMetaX
-	case strings.HasPrefix(res, "kunlunxin.com/"), strings.HasPrefix(res, "baidu.com/"):
-		return model.VendorKunlunXin
-	default:
-		return ""
-	}
+func isSecondaryResource(res string) bool {
+	return strings.HasSuffix(res, "-memory") ||
+		strings.HasSuffix(res, "-core") ||
+		strings.HasSuffix(res, "gpumem") ||
+		strings.HasSuffix(res, "gpucores") ||
+		strings.HasSuffix(res, "gpumem-percentage") ||
+		strings.HasSuffix(res, "/vcore") ||
+		strings.HasSuffix(res, "/vmemory")
 }

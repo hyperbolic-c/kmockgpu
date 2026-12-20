@@ -1,30 +1,21 @@
-# kmockgpu Phase 2 Delivery Report
+# kmockgpu Phase 2 Delivery & Hardening Report
 
 > **Target Architecture**: [architecture.md](file:///Users/liam/sangfor/AICP/kmockgpu/docs/architecture.md) (v2.1, §3.2, §3.3, §5.3–§5.5, §7 Phase 2, §8 E11/E15)
-> **Status Taxonomy**: `UNIT_PASS` / `INTEGRATION_PASS` / `E2E_PASS` (strictly separated; no unexecuted claims).
+> **Honest Status Taxonomy (P2-06)**: Strictly separates `UNIT_PASS`, `INTEGRATION_PASS`, `NATIVE_UNVERIFIED`, and `E2E_PASS`.
 
-## 1. Delivered Capabilities
+## 1. Delivered & Production-Wired Subsystems
 
-1. **MetaX & KunlunXin Production L1-B/C HAMi `v2.11.1` Codecs**:
-   - **MetaX** ([pkg/vendors/metax/hami_codec.go](file:///Users/liam/sangfor/AICP/kmockgpu/pkg/vendors/metax/hami_codec.go)): Separated production `WholeGPUHAMiCodec` (`metax-tech.com/gpu` + topology `losses`/`scores`) and `SGPUHAMiCodec` (`metax-tech.com/sgpu` + `vcore`/`vmemory` quantity truncation & zero-value guards + `BestEffort|FixedShare|BurstShare` + `sgpu-app-class` `online`/`offline` QoS rules + native allocation JSON + multi-container `;`-segment preservation).
-   - **KunlunXin** ([pkg/vendors/kunlun/hami_codec.go](file:///Users/liam/sangfor/AICP/kmockgpu/pkg/vendors/kunlun/hami_codec.go)): Separated production `WholeXPUHAMiCodec` (`kunlunxin.com/xpu` / `baidu.com/xpu` + `use/nouse-gpuuuid` filters + `BAIDU_COM_DEVICE_IDX`) and `VXPUHAMiCodec` (`kunlunxin.com/vxpu` + `vxpu-memory` granularity enforcement + strict anti-conflation guard rejecting `sriov-vf` mode).
-   - Preset profiles: [metax-sgpu-l1b.yaml](file:///Users/liam/sangfor/AICP/kmockgpu/profiles/metax-sgpu-l1b.yaml), [kunlun-vxpu-l1b.yaml](file:///Users/liam/sangfor/AICP/kmockgpu/profiles/kunlun-vxpu-l1b.yaml), [ascend-l2-dcmi.yaml](file:///Users/liam/sangfor/AICP/kmockgpu/profiles/ascend-l2-dcmi.yaml).
+| Subsystem | Runtime Wiring Status | Verification Status | Evidence / Remaining Gate |
+| :--- | :--- | :--- | :--- |
+| **4-Vendor Whole-Card L1-A + VAP + E17 Uninstall** | Wired in `kmockgpu-agent` + Helm | **`E2E_PASS`** | Live Kind `v0.33.0` CI (`kind-e2e`): real kubelet gRPC, VAP, `/metrics`, Helm pre-delete drain |
+| **MetaX Whole-Card + sGPU L1-B/C (`sgpu`/`vcore`/`vmemory`)** | Auto-wired via `HAMiCodecFactory` + `BuildResources` + `hamiNodeRegSurface` | **`INTEGRATION_PASS`** / HAMi live scheduler `NATIVE_UNVERIFIED` | Secondary resources registered, positional multi-container matching, QoS `sgpu-qos-policy`, `patch`-only K8s RBAC; pending live HAMi `v2.11.1` cluster E2E |
+| **KunlunXin Whole-Card + vXPU L1-B/C (`vxpu`/`vxpu-memory`)** | Auto-wired via `HAMiCodecFactory` + `BuildResources` + `hamiNodeRegSurface` | **`INTEGRATION_PASS`** / HAMi live scheduler `NATIVE_UNVERIFIED` | `use/nouse-gpuuuid`, `BAIDU_COM_DEVICE_IDX`, `sriov-vf` anti-conflation, granularity check; pending live HAMi `v2.11.1` cluster E2E |
+| **Unified Multi-Vendor L2 Hardware & `MultiSourceAllocWatch`** | Wired in `NodeAgent` (`unified_l2_hardware` StagePrereq) & `kmockgpu-agent` PodResources loop | **`INTEGRATION_PASS`** | Atomic revision staging, strict BDF validation, multi-group minor planner, AllocWatch revocation tombstones & `ObservedAt` monotonicity |
+| **Multi-Vendor CDI (`E15`) & Multi-Vendor NRI (`kmockgpu-nri`)** | Wired in `NodeAgent` + `kmockgpu-nri` + Helm `managementWhitelist` ConfigMap | **`INTEGRATION_PASS`** / containerd live CDI `NATIVE_UNVERIFIED` | Agent-held `0600` HMAC key covering `expiresAt`/`agentEpoch`/`hardwareDigest`, strict JSON decoding, verified-spec delivery, K8s API verified `spec.serviceAccountName` |
+| **C Shim Base (`libkmock_client.a`) & Ascend `libdcmi.so`** | Built into Docker image (`/opt/kmockgpu/shims/`) & atomically staged by Helm `stage-shims` initContainer | **`INTEGRATION_PASS`** / real `ascend-device-plugin` & `npu-exporter` `NATIVE_UNVERIFIED` | Env-locked prod `.so` (`!KMOCK_ALLOW_ENV_OVERRIDE`), recursive-descent JSON parser, strict RFC3339Nano, per-vendor E11 isolation, MindCluster 11-symbol ABI + `112B`/`100B` struct layout check |
+| **MetaX `libmxsml.so` & KunlunXin `libxpuml.so`** | Experimental Grade `[D]` scaffolds only | **Schema-Gated (`fidelity: l2` rejected)** | Gated until official `mxsml.h` / `xpuml.h` acquired |
+| **External Self-Healing Joint Loop (§5.5)** | `FaultEngine` + `EventsSince` cursor + `UnavailableAllocatedQuota` | **`INTEGRATION_PASS` (Simulated Controller)** | Pending live NVSentinel / MindCluster controller E2E |
+| **K3s Compatibility Boundary (`E14`)** | `kmockctl doctor` & `ValidateProfileAgainstCapabilities` | **`UNIT_PASS` / Live K3s `UNVERIFIED`** | Pending dedicated K3s CI runner |
 
-2. **Unified Multi-Vendor L2 Hardware Base & Multi-Source `AllocWatch`**:
-   - [pkg/hw/surface.go](file:///Users/liam/sangfor/AICP/kmockgpu/pkg/hw/surface.go): Node-level unified renderer merging PCI sysfs (`0x10de`, `0x19e5`, `0x9999`, `0x1d22` with cross-vendor BDF collision rejection), `/proc/modules`, `/dev/*` + unified `/dev/dri` minor allocation, and Linux `>=5.12` `overlayfs` + `procfs-hook` mount plan generation.
-   - [pkg/ledger/allocwatch.go](file:///Users/liam/sangfor/AICP/kmockgpu/pkg/ledger/allocwatch.go): Reconciles `Ledger` > `Native Annotation` > `PodResources v1` with fail-closed `PodUIDResolver` join (never fabricates `PodUID` from `PodName`).
-
-3. **Multi-Vendor CDI Manager (`E15`) & Multi-Vendor L2 NRI Engine**:
-   - [pkg/inject/cdi/manager.go](file:///Users/liam/sangfor/AICP/kmockgpu/pkg/inject/cdi/manager.go): Read-only CDI v0.6.0 spec generation with `agentEpoch`, `expiresAt`, and SHA-256 integrity digest. Missing, expired, stale-epoch, tampered, or writable CDI specs **Fail Closed** (`ErrCDIMissing` / `ErrCDIExpired` / `ErrCDIStaleEpoch` / `ErrCDICorrupt` / `ErrCDIWritableMount`).
-   - [pkg/inject/multi_nri.go](file:///Users/liam/sangfor/AICP/kmockgpu/pkg/inject/multi_nri.go): Unified 4-vendor 3-scope (`EmptyView` / `AllocationView` / `ManagementView`) NRI adjustment engine gated by E15 CDI verification.
-
-4. **Thin C Shim Base (`libkmock_client.a`) & Ascend `libdcmi.so` (Grade `[B]`)**:
-   - [shims/common/kmock_client.c](file:///Users/liam/sangfor/AICP/kmockgpu/shims/common/kmock_client.c): Pure C11 reference-counted, `pthread_atfork`-safe, `dlclose`-safe UDS client with bounded socket timeouts, fail-closed `EmptyView` & `expiresAt` checks, and E11 `driver_init_fail` propagation.
-   - [shims/ascend/dcmi_shim.c](file:///Users/liam/sangfor/AICP/kmockgpu/shims/ascend/dcmi_shim.c): Real compilable `libdcmi.so` exporting verified Ascend DCMI C ABI symbols (`dcmi_init`, `dcmi_get_card_list`, `dcmi_get_device_health`, `dcmi_get_device_errorcode_v2` with `0x80E01801`, `dcmi_get_device_memory_info_v3`, temperature/power/chip info).
-   - [shims/libmockfs/mockfs.c](file:///Users/liam/sangfor/AICP/kmockgpu/shims/libmockfs/mockfs.c): C-consumer `LD_PRELOAD` supplement (explicitly documented as C-only; Go consumers use `overlayfs` + `procfs-hook`).
-   - [shims/metax/mxsml_shim.c](file:///Users/liam/sangfor/AICP/kmockgpu/shims/metax/mxsml_shim.c) & [shims/kunlun/xpuml_shim.c](file:///Users/liam/sangfor/AICP/kmockgpu/shims/kunlun/xpuml_shim.c): Experimental Grade `[D]` scaffolds; `MockNodeProfile` schema continues to strictly reject `fidelity: l2` for MetaX/KunlunXin until official SDK headers (`mxsml.h` / `xpuml.h`) are acquired.
-
-5. **E11, E15, External Self-Healing Loop & Compatibility Matrix**:
-   - E11 (`driver_init_fail`): Preserves `BusPresent=true` so PCI sysfs stays discoverable while `libdcmi.so` `dcmi_init()` returns `DCMI_ERR_CODE_INNER_ERR (-8005)` (verified via real compiled C binary `dlopen`ing `libdcmi` against live Go UDS server).
-   - External Self-Healing Controller joint loop (§5.5) verified in [tests/phase2/phase2_gates_test.go](file:///Users/liam/sangfor/AICP/kmockgpu/tests/phase2/phase2_gates_test.go).
-   - Published native consumer & runtime compatibility matrix: [docs/compatibility-matrix.md](file:///Users/liam/sangfor/AICP/kmockgpu/docs/compatibility-matrix.md).
+## 2. Codex Phase 2 Review Remediation Summary
+All **10 P0**, **15 P1**, and **6 P2** items from the Codex Phase 2 review ([codex-phase2-review.md](file:///Users/liam/.gemini/antigravity-cli/brain/be470e6b-8ccc-4921-b912-3400f644f29d/scratch/codex-phase2-review.md)) were addressed and locked with regression tests in [codex_phase2_regression_test.go](file:///Users/liam/sangfor/AICP/kmockgpu/tests/remediation/codex_phase2_regression_test.go).

@@ -12,7 +12,9 @@ import (
 
 	"github.com/hyperbolic-c/kmockgpu/api/v1alpha1"
 	"github.com/hyperbolic-c/kmockgpu/pkg/fault"
+	"github.com/hyperbolic-c/kmockgpu/pkg/hw"
 	"github.com/hyperbolic-c/kmockgpu/pkg/inject"
+	"github.com/hyperbolic-c/kmockgpu/pkg/inject/cdi"
 	"github.com/hyperbolic-c/kmockgpu/pkg/inject/mokka"
 	"github.com/hyperbolic-c/kmockgpu/pkg/l1"
 	"github.com/hyperbolic-c/kmockgpu/pkg/ledger"
@@ -96,19 +98,23 @@ type Config struct {
 	HostKmsgPath          string // optional host kmsg path (ONLY used if kernelLog.mode=host && hostWriteAuthorized=true)
 	MokkaDriverRoot       string // optional NVIDIA L2 staged Mokka driver root (defaults to <StateRoot>/mokka/driver)
 	MokkaSharingRoute     mokka.SharingRoute
+	HardwareRoot          string // optional unified multi-vendor L2 hardware root (defaults to <StateRoot>/hw)
+	ShimRoot              string // optional directory holding staged vendor C shims (libdcmi.so, etc.)
 	ManagementWhitelist   []security.ManagementWhitelistRule
 	SnapshotTTL           time.Duration
+	TicketTTL             time.Duration
 }
 
 // NodeAgent integrates Profile validation, Doctor capability checks, OwnershipPlan validation,
 // Inventory + persistent UIDs, WAL Ledger, Fault Engine, Scoped UDS, Lifecycle-Aware DP,
-// Unified L1 Exporter, and Per-Surface Reconciler into one runnable Phase 1A node runtime.
+// Unified L1 Exporter, Unified L2 Hardware/CDI, MultiSourceAllocWatch, and Per-Surface Reconciler.
 type NodeAgent struct {
 	mu               sync.Mutex
 	cfg              Config
 	registry         *vendors.Registry
 	idStore          *model.InventoryIDStore
 	wal              *ledger.WAL
+	walReplay        []ledger.WALRecord
 	uds              *state.ScopedServer
 	dpManager        *l1.DevicePluginManager
 	exporter         *l1.UnifiedExporter
@@ -116,12 +122,17 @@ type NodeAgent struct {
 	faultEngine      *fault.Engine
 	faultLogSink     *fault.LogSink
 	overridesStore   *state.OverridesStore
+	allocWatch       *ledger.MultiSourceAllocWatch
 	hamiCodecs       map[string]vendors.HAMiCodec     // groupName -> HAMiCodec
 	txCoordsByRes    map[string]*ledger.TxCoordinator // resourceName -> shared TxCoordinator (P0-04, P0-11)
-	pendingTickets   map[string]*AllocationTicket     // ticketID -> pending two-stage kubelet allocation (P0-02)
+	pendingTickets   map[string]*AllocationTicket     // ticketID -> pending two-stage kubelet allocation (P0-02, P0-05)
 	ticketSeq        uint64
+	ticketTTL        time.Duration
 	mokkaStaged      *mokka.StagedNodeSurface
 	nriEngine        *inject.NRIEngine
+	hwTree           *hw.RenderedHardwareTree
+	cdiMgr           *cdi.Manager
+	l2Surf           *unifiedL2HardwareSurface
 	doctorReport     inject.DoctorReport
 	inventories      map[string]model.Inventory
 	allocSets        map[string]*model.AllocationSet // setUID -> AllocationSet
@@ -242,11 +253,16 @@ func NewNodeAgent(cfg Config) (*NodeAgent, error) {
 	}
 	exporter := l1.NewUnifiedExporter(metricsProviders...)
 
+	ticketTTL := cfg.TicketTTL
+	if ticketTTL <= 0 {
+		ticketTTL = 2 * time.Minute
+	}
 	a := &NodeAgent{
 		cfg:              cfg,
 		registry:         reg,
 		idStore:          idStore,
 		wal:              wal,
+		walReplay:        replay,
 		uds:              uds,
 		exporter:         exporter,
 		faultEngine:      faultEng,
@@ -255,11 +271,17 @@ func NewNodeAgent(cfg Config) (*NodeAgent, error) {
 		hamiCodecs:       make(map[string]vendors.HAMiCodec),
 		txCoordsByRes:    make(map[string]*ledger.TxCoordinator),
 		pendingTickets:   make(map[string]*AllocationTicket),
+		ticketTTL:        ticketTTL,
 		doctorReport:     docReport,
 		inventories:      inventories,
 		allocSets:        make(map[string]*model.AllocationSet),
 		allocByContainer: make(map[string]string),
 	}
+	var uidRes ledger.PodUIDResolver
+	if r, ok := cfg.ClusterStore.(ledger.PodUIDResolver); ok {
+		uidRes = r
+	}
+	a.allocWatch = ledger.NewMultiSourceAllocWatch(cfg.NodeName, uidRes, a)
 
 	// Replay active AllocationSets from WAL AND restore exact FaultEngine quotas on restart (P0-09, E06)!
 	for _, rec := range replay {
@@ -307,16 +329,66 @@ func NewNodeAgent(cfg Config) (*NodeAgent, error) {
 	dpMgr.SetRequireRegistrar(cfg.RequireClusterClients)
 	a.dpManager = dpMgr
 
-	// 8. Wire Per-Surface Reconciler (Stage 1: uds [+ optional mokka_l2_hardware] -> Stage 2: device_plugin, node_metadata, exporter).
+	// 7.5 Auto-register production HAMi v2.11.1 codecs for all groups with hami.enabled=true (P0-03)!
+	for _, g := range cfg.Profile.Spec.AcceleratorGroups {
+		if g.HAMi != nil && g.HAMi.Enabled {
+			codec, cerr := BuildHAMiCodecForGroup(g)
+			if cerr != nil {
+				uds.Shutdown()
+				_ = wal.Close()
+				return nil, fmt.Errorf("auto-register HAMi codec for group %q: %w", g.Name, cerr)
+			}
+			if codec != nil {
+				a.RegisterHAMiCodec(g.Name, codec)
+			}
+		}
+	}
+
+	// 8. Wire Per-Surface Reconciler (Stage 1: uds [+ unified_l2_hardware + mokka_l2_hardware] -> Stage 2: device_plugin, node_metadata, hami_node_registration, exporter).
 	surfaces := []SurfaceApplier{
 		&udsSurface{agent: a},
 	}
 	hasNVIDIAL2 := false
+	hasAnyL2 := false
 	for _, g := range cfg.Profile.Spec.AcceleratorGroups {
-		if g.Vendor == model.VendorNVIDIA && g.Fidelity == ownership.FidelityL2 && g.OwnershipPlan.HardwareSurfaces == ownership.PublisherKmockGPU {
-			hasNVIDIAL2 = true
-			break
+		if g.Fidelity == ownership.FidelityL2 && g.OwnershipPlan.HardwareSurfaces == ownership.PublisherKmockGPU {
+			hasAnyL2 = true
+			if g.Vendor == model.VendorNVIDIA {
+				hasNVIDIAL2 = true
+			}
 		}
+	}
+	if hasAnyL2 {
+		hwRoot := cfg.HardwareRoot
+		if hwRoot == "" {
+			hwRoot = filepath.Join(cfg.StateRoot, "hw")
+		}
+		hwRenderer, rerr := hw.NewUnifiedHardwareRenderer(hwRoot)
+		if rerr != nil {
+			uds.Shutdown()
+			_ = wal.Close()
+			return nil, fmt.Errorf("init unified L2 hardware renderer: %w", rerr)
+		}
+		var cdiMgr *cdi.Manager
+		if cfg.CDISpecDir != "" {
+			keyPath := filepath.Join(cfg.StateRoot, "cdi-trust.key")
+			cm, cerr := cdi.NewManagerWithKeyFile(cfg.CDISpecDir, keyPath, 5*time.Minute)
+			if cerr != nil {
+				uds.Shutdown()
+				_ = wal.Close()
+				return nil, fmt.Errorf("init signed CDI manager: %w", cerr)
+			}
+			cdiMgr = cm
+			a.cdiMgr = cm
+		}
+		l2Surf := &unifiedL2HardwareSurface{
+			agent:      a,
+			hwRenderer: hwRenderer,
+			cdiMgr:     cdiMgr,
+			shimRoot:   cfg.ShimRoot,
+		}
+		a.l2Surf = l2Surf
+		surfaces = append(surfaces, l2Surf)
 	}
 	if hasNVIDIAL2 {
 		driverRoot := cfg.MokkaDriverRoot
@@ -333,6 +405,7 @@ func NewNodeAgent(cfg Config) (*NodeAgent, error) {
 	surfaces = append(surfaces,
 		&dpSurface{agent: a},
 		&metadataSurface{agent: a},
+		&hamiNodeRegSurface{agent: a},
 		&exporterSurface{agent: a},
 	)
 	a.reconciler = NewReconciler(surfaces...)
@@ -615,7 +688,73 @@ func (a *NodeAgent) BindAllocationTicket(ctx context.Context, ticketID, podUID, 
 	})
 }
 
-// ReleasePod durably revokes all AllocationSets owned by podUID (P0-10):
+// ReapExpiredTickets reclaims quota held by unconsumed two-stage kubelet AllocationTickets past TicketTTL (P0-05).
+func (a *NodeAgent) ReapExpiredTickets(now time.Time) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	reaped := 0
+	for tid, tkt := range a.pendingTickets {
+		if now.Sub(tkt.CreatedAt) >= a.ticketTTL {
+			for _, devID := range tkt.DeviceIDs {
+				if devSpec, found := a.findDeviceLocked(devID); found {
+					_ = a.faultEngine.ReleaseAllocation(devSpec.Identity.UID, devSpec.AllocatableMemBytes, devSpec.ComputeBasisPoints)
+				}
+			}
+			delete(a.pendingTickets, tid)
+			reaped++
+		}
+	}
+	return reaped
+}
+
+// BindTicketByDevices reconciles an observed (PodUID, ContainerName, ResourceName, DeviceIDs) from PodResources/Informer
+// against a matching pending AllocationTicket, preventing permanent ticket quota leaks in real kubelet L1-A mode (P0-05).
+func (a *NodeAgent) BindTicketByDevices(ctx context.Context, podUID, namespace, podName, containerName, resourceName string, deviceIDs []string) (bool, error) {
+	a.mu.Lock()
+	var matchedTID string
+	for tid, tkt := range a.pendingTickets {
+		if tkt.ResourceName == resourceName && sameStringSet(tkt.DeviceIDs, deviceIDs) {
+			matchedTID = tid
+			break
+		}
+	}
+	a.mu.Unlock()
+	if matchedTID == "" {
+		return false, nil
+	}
+	_, err := a.BindAllocationTicket(ctx, matchedTID, podUID, namespace, podName, containerName)
+	return err == nil, err
+}
+
+// LookupDevice implements ledger.DeviceLookup so MultiSourceAllocWatch resolves canonical DeviceSpecs (P0-01).
+func (a *NodeAgent) LookupDevice(id string) (model.DeviceSpec, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.findDeviceLocked(id)
+}
+
+// AllocWatch exposes the NodeAgent's wired MultiSourceAllocWatch instance (P0-01).
+func (a *NodeAgent) AllocWatch() *ledger.MultiSourceAllocWatch { return a.allocWatch }
+
+func sameStringSet(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	m := make(map[string]int, len(a))
+	for _, s := range a {
+		m[s]++
+	}
+	for _, s := range b {
+		if m[s] == 0 {
+			return false
+		}
+		m[s]--
+	}
+	return true
+}
+
+// ReleasePod durably revokes all AllocationSets owned by podUID (P0-10, P1-14):
 //  1. Persist WALRevoked AND revoke UDS surface FIRST (failing closed on persistence error!)
 //  2. ONLY release FaultEngine quota and memory maps AFTER revocation is durable!
 //  3. Refresh Exporter view immediately (P2-02).
@@ -657,6 +796,9 @@ func (a *NodeAgent) ReleasePod(podUID string) error {
 		a.mu.Unlock()
 	}
 
+	if a.allocWatch != nil {
+		a.allocWatch.ForgetPod(podUID)
+	}
 	a.exporter.UpdateView(a.CurrentView())
 	return errors.Join(errs...)
 }
@@ -838,6 +980,11 @@ func (u *udsSurface) Apply(_ context.Context, view model.ImmutableView) error {
 			BusPresent:           d.BusPresent,
 			DriverInitFailed:     d.DriverInitFailed,
 			FaultCodes:           append([]string(nil), d.ActiveFaultCodes...),
+			Model:                d.Model,
+			PhysicalCardID:       d.Identity.PhysicalCardID,
+			CardLocalID:          d.Identity.CardLocalID,
+			LogicalIndex:         d.Identity.LogicalIndex,
+			AllocatedMemoryBytes: d.AllocatedMemoryBytes,
 			TemperatureMilliC:    d.TemperatureMilliC,
 			PowerUsageMilliWatts: d.PowerUsageMilliWatts,
 		}
@@ -916,14 +1063,8 @@ func (m *metadataSurface) Apply(ctx context.Context, view model.ImmutableView) e
 			return err
 		}
 	}
-	if m.agent.cfg.CDISpecDir != "" {
-		if err := os.MkdirAll(m.agent.cfg.CDISpecDir, 0o755); err != nil {
-			return err
-		}
-		if err := os.WriteFile(filepath.Join(m.agent.cfg.CDISpecDir, "kmockgpu.json"), []byte("{}\n"), 0o644); err != nil {
-			return err
-		}
-	}
+	// NOTE (P0-09): Never write an empty `{}` placeholder CDI file into CDISpecDir;
+	// real CDI v0.6.0 specs are managed exclusively by cdiSurface / mokkaL2Surface!
 	return nil
 }
 func (m *metadataSurface) Revoke(ctx context.Context) error {
@@ -932,18 +1073,19 @@ func (m *metadataSurface) Revoke(ctx context.Context) error {
 	aKeys := append([]string(nil), m.agent.managedAnnos...)
 	m.agent.mu.Unlock()
 
+	var errs []error
+	// P2-02: Aggregate cleanup errors so an API failure never skips local NFD/CDI cleanup!
 	if m.agent.cfg.MetadataClient != nil {
 		if err := m.agent.cfg.MetadataClient.RemoveManagedMetadata(ctx, m.agent.cfg.NodeName, lKeys, aKeys); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
 	if m.agent.cfg.NFDFeatureDir != "" {
-		_ = os.Remove(filepath.Join(m.agent.cfg.NFDFeatureDir, "kmockgpu-features"))
+		if err := os.Remove(filepath.Join(m.agent.cfg.NFDFeatureDir, "kmockgpu-features")); err != nil && !os.IsNotExist(err) {
+			errs = append(errs, err)
+		}
 	}
-	if m.agent.cfg.CDISpecDir != "" {
-		_ = os.Remove(filepath.Join(m.agent.cfg.CDISpecDir, "kmockgpu.json"))
-	}
-	return nil
+	return errors.Join(errs...)
 }
 
 type exporterSurface struct{ agent *NodeAgent }

@@ -14,9 +14,14 @@ const char *kmockgpu_xpuml_evidence_grade(void) {
 }
 
 int xpumlInit(void) {
-    kmock_status_t st = kmock_client_init();
+    kmock_status_t st = kmock_client_init_vendor("kunlunxin");
     if (st == KMOCK_ERR_DRIVER_INIT_FAIL) return XPUML_ERROR_DRIVER_NOT_LOADED;
     return st == KMOCK_OK ? XPUML_SUCCESS : XPUML_ERROR_UNKNOWN;
+}
+
+int xpumlShutdown(void) {
+    kmock_client_shutdown();
+    return XPUML_SUCCESS;
 }
 
 int xpumlDeviceGetCount(unsigned int *count) {

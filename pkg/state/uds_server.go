@@ -28,12 +28,17 @@ const (
 	ScopeAllocation ViewScope = "allocation"
 )
 
-// DeviceHealthSnapshot records authoritative per-device health & telemetry inside AllocationSnapshot (P1-07, E11).
+// DeviceHealthSnapshot records authoritative per-device health, identity & telemetry inside AllocationSnapshot (P1-07, E11).
 type DeviceHealthSnapshot struct {
 	Healthy              bool     `json:"healthy"`
 	BusPresent           bool     `json:"busPresent"`
 	DriverInitFailed     bool     `json:"driverInitFailed,omitempty"`
 	FaultCodes           []string `json:"faultCodes,omitempty"`
+	Model                string   `json:"model,omitempty"`
+	PhysicalCardID       int      `json:"physicalCardID"`
+	CardLocalID          int      `json:"cardLocalID"`
+	LogicalIndex         int      `json:"logicalIndex"`
+	AllocatedMemoryBytes uint64   `json:"allocatedMemoryBytes,omitempty"`
 	TemperatureMilliC    int64    `json:"temperatureMilliC"`
 	PowerUsageMilliWatts int64    `json:"powerUsageMilliWatts"`
 }
@@ -79,9 +84,10 @@ type scopedListener struct {
 }
 
 func (sl *scopedListener) track(c net.Conn) bool {
+	const maxConcurrentConns = 128 // P1-05: bound concurrent UDS connections per listener
 	sl.mu.Lock()
 	defer sl.mu.Unlock()
-	if sl.closed {
+	if sl.closed || len(sl.conns) >= maxConcurrentConns {
 		return false
 	}
 	sl.conns[c] = struct{}{}
@@ -344,9 +350,16 @@ func (s *ScopedServer) serveListener(key string, sl *scopedListener) {
 }
 
 func (s *ScopedServer) handleConn(key string, sl *scopedListener, conn net.Conn) {
+	const maxReqBytes = 4096 // P1-05: bound incoming request line size
 	scanner := bufio.NewScanner(conn)
+	scanner.Buffer(make([]byte, 1024), maxReqBytes)
 	enc := json.NewEncoder(conn)
-	for scanner.Scan() {
+	for {
+		// P1-05: enforce idle read deadline so stale/slow clients never hold server goroutines indefinitely.
+		_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
+		if !scanner.Scan() {
+			return
+		}
 		var req UDSRequest
 		if err := json.Unmarshal(scanner.Bytes(), &req); err != nil {
 			_ = enc.Encode(UDSResponse{OK: false, Error: "invalid request json"})
@@ -365,6 +378,7 @@ func (s *ScopedServer) handleConn(key string, sl *scopedListener, conn net.Conn)
 			_ = enc.Encode(UDSResponse{OK: false, Error: "allocation revoked"})
 			return
 		}
+		_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 		_ = enc.Encode(UDSResponse{OK: true, Snapshot: snap})
 	}
 }
@@ -481,7 +495,7 @@ func ReadSnapshotWithFallback(snapPath string, now time.Time) (*AllocationSnapsh
 	if snap.SchemaVersion != SnapshotSchemaVersion {
 		return nil, fmt.Errorf("unsupported snapshot schema %q", snap.SchemaVersion)
 	}
-	if now.After(snap.ExpiresAt) {
+	if !now.Before(snap.ExpiresAt) {
 		return nil, fmt.Errorf("snapshot expired at %s (fail-closed: returning 0 devices)", snap.ExpiresAt.Format(time.RFC3339))
 	}
 	return &snap, nil

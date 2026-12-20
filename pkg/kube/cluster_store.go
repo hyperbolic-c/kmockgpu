@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
@@ -141,7 +143,46 @@ func (s *KubeClusterStore) ListAllPodsOnNode(nodeName string) []*ledger.PodState
 	return out
 }
 
-// PatchPodAnnotations performs an optimistic ResourceVersion-checked update on the Pod's annotations (P0-06).
+// ResolvePodUID implements ledger.PodUIDResolver against the live node-scoped Pod Informer.
+func (s *KubeClusterStore) ResolvePodUID(namespace, podName string) (string, bool) {
+	for _, obj := range s.podInformer.GetStore().List() {
+		p, ok := obj.(*corev1.Pod)
+		if !ok || p.Namespace != namespace || p.Name != podName || p.DeletionTimestamp != nil {
+			continue
+		}
+		if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		return string(p.UID), true
+	}
+	return "", false
+}
+
+// ResolvePodCreatedAt implements ledger.PodCreationResolver for E08 same-name Pod protection (P1-14).
+func (s *KubeClusterStore) ResolvePodCreatedAt(podUID string) (time.Time, bool) {
+	for _, obj := range s.podInformer.GetStore().List() {
+		p, ok := obj.(*corev1.Pod)
+		if ok && string(p.UID) == podUID {
+			return p.CreationTimestamp.Time, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// jsonPatchOp models a single RFC 6902 JSON Patch operation used with K8s PATCH verb (P0-06).
+type jsonPatchOp struct {
+	Op    string `json:"op"`
+	Path  string `json:"path"`
+	Value any    `json:"value,omitempty"`
+}
+
+func escapeJSONPointer(token string) string {
+	r := strings.NewReplacer("~", "~0", "/", "~1")
+	return r.Replace(token)
+}
+
+// PatchPodAnnotations performs an optimistic ResourceVersion+UID-checked RFC 6902 JSON Patch
+// using ONLY the least-privilege `patch` RBAC verb (P0-06: never calls Update/PUT!).
 func (s *KubeClusterStore) PatchPodAnnotations(podUID string, set map[string]string, remove []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -157,7 +198,7 @@ func (s *KubeClusterStore) PatchPodAnnotations(podUID string, set map[string]str
 		return fmt.Errorf("pod %q not found in informer cache", podUID)
 	}
 
-	// Fetch fresh Pod with current ResourceVersion so concurrent annotation updates trigger 409 Conflict instead of silent overwrite!
+	// Fetch fresh Pod with current ResourceVersion so concurrent annotation updates fail atomically via JSON Patch `test`!
 	fresh, err := s.client.CoreV1().Pods(target.Namespace).Get(ctx, target.Name, metav1.GetOptions{})
 	if err != nil {
 		return fmt.Errorf("get pod %s/%s: %w", target.Namespace, target.Name, err)
@@ -165,22 +206,55 @@ func (s *KubeClusterStore) PatchPodAnnotations(podUID string, set map[string]str
 	if string(fresh.UID) != podUID {
 		return fmt.Errorf("pod UID mismatch on %s/%s: expected %s, got %s", target.Namespace, target.Name, podUID, fresh.UID)
 	}
-	if fresh.Annotations == nil {
-		fresh.Annotations = make(map[string]string)
+
+	ops := []jsonPatchOp{
+		{Op: "test", Path: "/metadata/uid", Value: podUID},
+	}
+	if fresh.ResourceVersion != "" {
+		ops = append(ops, jsonPatchOp{Op: "test", Path: "/metadata/resourceVersion", Value: fresh.ResourceVersion})
+	}
+	precondCount := len(ops)
+	if len(fresh.Annotations) == 0 && len(set) > 0 {
+		ops = append(ops, jsonPatchOp{Op: "add", Path: "/metadata/annotations", Value: map[string]string{}})
 	}
 	for k, v := range set {
-		fresh.Annotations[k] = v
+		op := "add"
+		if fresh.Annotations != nil {
+			if _, exists := fresh.Annotations[k]; exists {
+				op = "replace"
+			}
+		}
+		ops = append(ops, jsonPatchOp{
+			Op:    op,
+			Path:  "/metadata/annotations/" + escapeJSONPointer(k),
+			Value: v,
+		})
 	}
 	for _, k := range remove {
-		delete(fresh.Annotations, k)
+		if fresh.Annotations != nil {
+			if _, exists := fresh.Annotations[k]; exists {
+				ops = append(ops, jsonPatchOp{
+					Op:   "remove",
+					Path: "/metadata/annotations/" + escapeJSONPointer(k),
+				})
+			}
+		}
 	}
-	if _, err := s.client.CoreV1().Pods(fresh.Namespace).Update(ctx, fresh, metav1.UpdateOptions{}); err != nil {
-		return fmt.Errorf("conditional update pod %s/%s annotations (rv=%s): %w", fresh.Namespace, fresh.Name, fresh.ResourceVersion, err)
+	if len(ops) == precondCount {
+		return nil
+	}
+	payload, err := json.Marshal(ops)
+	if err != nil {
+		return err
+	}
+	if _, err := s.client.CoreV1().Pods(fresh.Namespace).Patch(ctx, fresh.Name, types.JSONPatchType, payload, metav1.PatchOptions{}); err != nil {
+		return fmt.Errorf("conditional json-patch pod %s/%s annotations (rv=%s): %w", fresh.Namespace, fresh.Name, fresh.ResourceVersion, err)
 	}
 	return nil
 }
 
-// AcquireNodeLock atomically writes hami.io/mutex.lock on the Node using ResourceVersion optimistic concurrency (P0-06, P0-08).
+// AcquireNodeLock atomically writes hami.io/mutex.lock on the Node using RFC 6902 JSON Patch
+// with a ResourceVersion `test` precondition (P0-06, P0-08: uses ONLY `patch` RBAC verb!).
 func (s *KubeClusterStore) AcquireNodeLock(nodeName, podUID string) (ledger.NodeLock, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -190,13 +264,14 @@ func (s *KubeClusterStore) AcquireNodeLock(nodeName, podUID string) (ledger.Node
 		return ledger.NodeLock{}, fmt.Errorf("get node %s for lock: %w", nodeName, err)
 	}
 	now := time.Now().UTC()
+	hadLock := false
 	if raw, exists := node.Annotations[HAMiNodeLockAnnotation]; exists && raw != "" {
+		hadLock = true
 		var existing ledger.NodeLock
 		if uerr := json.Unmarshal([]byte(raw), &existing); uerr == nil {
 			if now.Sub(existing.AcquiredAt) < s.lockTTL {
 				return ledger.NodeLock{}, fmt.Errorf("node %s locked by pod %s (gen=%d)", nodeName, existing.PodUID, existing.LockGeneration)
 			}
-			// Stale expired lock: advance generation past it!
 			s.mu.Lock()
 			if existing.LockGeneration >= s.lockGenSeq {
 				s.lockGenSeq = existing.LockGeneration
@@ -217,18 +292,35 @@ func (s *KubeClusterStore) AcquireNodeLock(nodeName, podUID string) (ledger.Node
 		AcquiredAt:     now,
 	}
 	rawLock, _ := json.Marshal(lock)
-	updated := node.DeepCopy()
-	if updated.Annotations == nil {
-		updated.Annotations = make(map[string]string)
+
+	var ops []jsonPatchOp
+	if node.ResourceVersion != "" {
+		ops = append(ops, jsonPatchOp{Op: "test", Path: "/metadata/resourceVersion", Value: node.ResourceVersion})
 	}
-	updated.Annotations[HAMiNodeLockAnnotation] = string(rawLock)
-	if _, err := s.client.CoreV1().Nodes().Update(ctx, updated, metav1.UpdateOptions{}); err != nil {
-		return ledger.NodeLock{}, fmt.Errorf("acquire node lock on %s (rv=%s): %w", nodeName, node.ResourceVersion, err)
+	if len(node.Annotations) == 0 {
+		ops = append(ops, jsonPatchOp{Op: "add", Path: "/metadata/annotations", Value: map[string]string{}})
+	}
+	op := "add"
+	if hadLock {
+		op = "replace"
+	}
+	ops = append(ops, jsonPatchOp{
+		Op:    op,
+		Path:  "/metadata/annotations/" + escapeJSONPointer(HAMiNodeLockAnnotation),
+		Value: string(rawLock),
+	})
+	payload, err := json.Marshal(ops)
+	if err != nil {
+		return ledger.NodeLock{}, err
+	}
+	if _, err := s.client.CoreV1().Nodes().Patch(ctx, nodeName, types.JSONPatchType, payload, metav1.PatchOptions{}); err != nil {
+		return ledger.NodeLock{}, fmt.Errorf("acquire node lock via json-patch on %s (rv=%s): %w", nodeName, node.ResourceVersion, err)
 	}
 	return lock, nil
 }
 
-// ReleaseNodeLock verifies PodUID + LockGeneration on the live Node annotation before releasing (P0-08).
+// ReleaseNodeLock verifies PodUID + LockGeneration on the live Node annotation and removes it
+// via conditional RFC 6902 JSON Patch (`patch` verb only, P0-06/P0-08).
 func (s *KubeClusterStore) ReleaseNodeLock(lock ledger.NodeLock) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -250,10 +342,21 @@ func (s *KubeClusterStore) ReleaseNodeLock(lock ledger.NodeLock) error {
 			lock.NodeName, existing.PodUID, existing.LockGeneration, lock.PodUID, lock.LockGeneration)
 	}
 
-	updated := node.DeepCopy()
-	delete(updated.Annotations, HAMiNodeLockAnnotation)
-	if _, err := s.client.CoreV1().Nodes().Update(ctx, updated, metav1.UpdateOptions{}); err != nil {
-		return fmt.Errorf("release node lock on %s: %w", lock.NodeName, err)
+	lockPath := "/metadata/annotations/" + escapeJSONPointer(HAMiNodeLockAnnotation)
+	var ops []jsonPatchOp
+	if node.ResourceVersion != "" {
+		ops = append(ops, jsonPatchOp{Op: "test", Path: "/metadata/resourceVersion", Value: node.ResourceVersion})
+	}
+	ops = append(ops,
+		jsonPatchOp{Op: "test", Path: lockPath, Value: raw},
+		jsonPatchOp{Op: "remove", Path: lockPath},
+	)
+	payload, err := json.Marshal(ops)
+	if err != nil {
+		return err
+	}
+	if _, err := s.client.CoreV1().Nodes().Patch(ctx, lock.NodeName, types.JSONPatchType, payload, metav1.PatchOptions{}); err != nil {
+		return fmt.Errorf("release node lock via json-patch on %s: %w", lock.NodeName, err)
 	}
 	return nil
 }
@@ -298,15 +401,34 @@ func corePodToState(p *corev1.Pod) *ledger.PodState {
 	for _, cs := range p.Status.ContainerStatuses {
 		ready[cs.Name] = cs.Ready
 	}
+	names := make([]string, 0, len(p.Spec.Containers))
+	limits := make(map[string]map[string]string, len(p.Spec.Containers))
+	for _, c := range p.Spec.Containers {
+		names = append(names, c.Name)
+		if len(c.Resources.Limits) > 0 {
+			m := make(map[string]string, len(c.Resources.Limits))
+			for rk, rv := range c.Resources.Limits {
+				m[string(rk)] = rv.String()
+			}
+			limits[c.Name] = m
+		}
+	}
+	sa := p.Spec.ServiceAccountName
+	if sa == "" {
+		sa = p.Spec.DeprecatedServiceAccount
+	}
 	return &ledger.PodState{
-		UID:            string(p.UID),
-		Namespace:      p.Namespace,
-		Name:           p.Name,
-		NodeName:       p.Spec.NodeName,
-		Phase:          string(p.Status.Phase),
-		Deleted:        p.DeletionTimestamp != nil,
-		ContainerReady: ready,
-		Annotations:    annos,
-		CreatedAt:      p.CreationTimestamp.Time,
+		UID:             string(p.UID),
+		Namespace:       p.Namespace,
+		Name:            p.Name,
+		NodeName:        p.Spec.NodeName,
+		ServiceAccount:  sa,
+		Phase:           string(p.Status.Phase),
+		Deleted:         p.DeletionTimestamp != nil,
+		ContainerNames:  names,
+		ContainerLimits: limits,
+		ContainerReady:  ready,
+		Annotations:     annos,
+		CreatedAt:       p.CreationTimestamp.Time,
 	}
 }

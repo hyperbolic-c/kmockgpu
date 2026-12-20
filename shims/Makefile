@@ -1,6 +1,6 @@
 CC ?= cc
 AR ?= ar
-CFLAGS ?= -O2 -Wall -Wextra -fPIC -std=c11 -pthread
+CFLAGS ?= -O2 -Wall -Wextra -Werror -fPIC -std=c11 -pthread
 UNAME_S := $(shell uname -s)
 
 BUILD_DIR ?= build
@@ -21,14 +21,21 @@ else
   DL_LIB :=
 endif
 
-.PHONY: all clean
+.PHONY: all prod test-libs clean
 
-all: $(BUILD_DIR)/libkmock_client.a \
-     $(BUILD_DIR)/libdcmi.$(SHLIB_EXT) \
-     $(BUILD_DIR)/libmockfs.$(SHLIB_EXT) \
-     $(BUILD_DIR)/libmxsml.$(SHLIB_EXT) \
-     $(BUILD_DIR)/libxpuml.$(SHLIB_EXT) \
-     $(BUILD_DIR)/dcmi_abi_test
+# Production libraries compile WITHOUT KMOCK_ALLOW_ENV_OVERRIDE (P0-08 unforgeable path binding).
+prod: $(BUILD_DIR)/libkmock_client.a \
+      $(BUILD_DIR)/libdcmi.$(SHLIB_EXT) \
+      $(BUILD_DIR)/libmockfs.$(SHLIB_EXT) \
+      $(BUILD_DIR)/libmxsml.$(SHLIB_EXT) \
+      $(BUILD_DIR)/libxpuml.$(SHLIB_EXT)
+
+# Test-only libraries allow KMOCKGPU_STATE_SOCK/SNAPSHOT_PATH overrides for out-of-container harnesses.
+test-libs: $(BUILD_DIR)/libkmock_client_test.a \
+           $(BUILD_DIR)/libdcmi_test.$(SHLIB_EXT) \
+           $(BUILD_DIR)/dcmi_abi_test
+
+all: prod test-libs
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -39,8 +46,17 @@ $(BUILD_DIR)/kmock_client.o: common/kmock_client.c common/kmock_client.h | $(BUI
 $(BUILD_DIR)/libkmock_client.a: $(BUILD_DIR)/kmock_client.o
 	$(AR) rcs $@ $<
 
+$(BUILD_DIR)/kmock_client_test.o: common/kmock_client.c common/kmock_client.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -DKMOCK_ALLOW_ENV_OVERRIDE=1 -c common/kmock_client.c -o $@
+
+$(BUILD_DIR)/libkmock_client_test.a: $(BUILD_DIR)/kmock_client_test.o
+	$(AR) rcs $@ $<
+
 $(BUILD_DIR)/libdcmi.$(SHLIB_EXT): ascend/dcmi_shim.c ascend/dcmi_shim.h $(BUILD_DIR)/libkmock_client.a | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -shared $(SONAME_DCMI) ascend/dcmi_shim.c $(BUILD_DIR)/libkmock_client.a -o $@
+
+$(BUILD_DIR)/libdcmi_test.$(SHLIB_EXT): ascend/dcmi_shim.c ascend/dcmi_shim.h $(BUILD_DIR)/libkmock_client_test.a | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -shared $(SONAME_DCMI) ascend/dcmi_shim.c $(BUILD_DIR)/libkmock_client_test.a -o $@
 
 $(BUILD_DIR)/libmockfs.$(SHLIB_EXT): libmockfs/mockfs.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -shared $(SONAME_MOCKFS) libmockfs/mockfs.c $(DL_LIB) -o $@

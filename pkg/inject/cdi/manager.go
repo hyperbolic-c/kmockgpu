@@ -1,6 +1,9 @@
 package cdi
 
 import (
+	"bytes"
+	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -20,23 +23,26 @@ import (
 const (
 	CDISpecVersion = "0.6.0"
 
-	AnnoAgentEpoch  = "kmockgpu.io/agent-epoch"
-	AnnoRevision    = "kmockgpu.io/revision"
-	AnnoGeneratedAt = "kmockgpu.io/generated-at"
-	AnnoExpiresAt   = "kmockgpu.io/expires-at"
-	AnnoDigest      = "kmockgpu.io/sha256"
+	AnnoAgentEpoch     = "kmockgpu.io/agent-epoch"
+	AnnoRevision       = "kmockgpu.io/revision"
+	AnnoGeneratedAt    = "kmockgpu.io/generated-at"
+	AnnoExpiresAt      = "kmockgpu.io/expires-at"
+	AnnoHardwareDigest = "kmockgpu.io/hardware-digest"
+	AnnoHMAC           = "kmockgpu.io/hmac-sha256"
 )
 
 var (
-	// Sentinel errors for E15 fail-closed CDI verification.
+	// Sentinel errors for E15 fail-closed CDI verification (P0-09).
 	ErrCDIMissing       = errors.New("CDI spec file missing (fail-closed: refusing to widen device authorization)")
-	ErrCDICorrupt       = errors.New("CDI spec file corrupt or integrity digest mismatch (fail-closed)")
+	ErrCDICorrupt       = errors.New("CDI spec file corrupt or integrity MAC mismatch (fail-closed)")
 	ErrCDIExpired       = errors.New("CDI spec file expired (fail-closed: refusing stale device grant)")
 	ErrCDIStaleEpoch    = errors.New("CDI spec agentEpoch mismatch (fail-closed)")
+	ErrCDIStaleRevision = errors.New("CDI spec hardware revision/digest mismatch (fail-closed)")
 	ErrCDIWritableMount = errors.New("CDI spec contains forbidden writable mount (fail-closed)")
 )
 
-// Spec models a multi-vendor CDI v0.6.0 specification with signed/hashed freshness annotations (E15).
+// Spec models a multi-vendor CDI v0.6.0 specification with Agent-keyed HMAC integrity over ALL fields
+// INCLUDING freshness metadata (agentEpoch, revision, generatedAt, expiresAt, hardwareDigest) (P0-09).
 type Spec struct {
 	CDIVersion     string            `json:"cdiVersion"`
 	Kind           string            `json:"kind"`
@@ -46,8 +52,9 @@ type Spec struct {
 }
 
 type Device struct {
-	Name           string         `json:"name"`
-	ContainerEdits ContainerEdits `json:"containerEdits"`
+	Name           string            `json:"name"`
+	Annotations    map[string]string `json:"annotations,omitempty"`
+	ContainerEdits ContainerEdits    `json:"containerEdits"`
 }
 
 type ContainerEdits struct {
@@ -67,14 +74,55 @@ type Mount struct {
 	Options       []string `json:"options"`
 }
 
-// Manager generates, renews, verifies, and cleans up multi-vendor read-only CDI v0.6.0 specs (E15).
+// Manager generates, renews, verifies, and cleans up multi-vendor read-only CDI v0.6.0 specs (P0-09 / E15).
+// Uses an Agent-held HMAC key (stored mode 0600 outside container mounts) so modifying expiresAt, agentEpoch,
+// revision, devices, or unknown fields is cryptographically detected and rejected!
 type Manager struct {
-	cdiDir string
-	ttl    time.Duration
+	cdiDir  string
+	ttl     time.Duration
+	hmacKey []byte
 }
 
-// NewManager constructs a multi-vendor CDI manager writing specs into cdiDir.
+// NewManager constructs a multi-vendor CDI manager writing specs into cdiDir with an ephemeral trust key.
+// For multi-process Agent + NRI sharing, use NewManagerWithKeyFile(cdiDir, keyPath, ttl).
 func NewManager(cdiDir string, ttl time.Duration) (*Manager, error) {
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		return nil, fmt.Errorf("generate CDI trust key: %w", err)
+	}
+	return newManagerWithKey(cdiDir, ttl, key)
+}
+
+// NewManagerWithKeyFile loads or generates a 0600 Agent-held HMAC trust key shared ONLY between
+// kmockgpu-agent and kmockgpu-nri (never mounted into workload containers) (P0-09).
+func NewManagerWithKeyFile(cdiDir, keyPath string, ttl time.Duration) (*Manager, error) {
+	if keyPath == "" {
+		return NewManager(cdiDir, ttl)
+	}
+	if err := os.MkdirAll(filepath.Dir(keyPath), 0o700); err != nil {
+		return nil, fmt.Errorf("create key dir: %w", err)
+	}
+	var key []byte
+	if raw, err := os.ReadFile(keyPath); err == nil && len(raw) >= 32 {
+		key = raw[:32]
+	} else {
+		key = make([]byte, 32)
+		if _, err := rand.Read(key); err != nil {
+			return nil, fmt.Errorf("generate CDI trust key: %w", err)
+		}
+		tmp := keyPath + ".tmp"
+		if err := os.WriteFile(tmp, key, 0o600); err != nil {
+			return nil, err
+		}
+		if err := os.Rename(tmp, keyPath); err != nil {
+			_ = os.Remove(tmp)
+			return nil, err
+		}
+	}
+	return newManagerWithKey(cdiDir, ttl, key)
+}
+
+func newManagerWithKey(cdiDir string, ttl time.Duration, key []byte) (*Manager, error) {
 	if cdiDir == "" {
 		return nil, errors.New("cdiDir must not be empty")
 	}
@@ -84,7 +132,7 @@ func NewManager(cdiDir string, ttl time.Duration) (*Manager, error) {
 	if err := os.MkdirAll(cdiDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create cdi dir %s: %w", cdiDir, err)
 	}
-	return &Manager{cdiDir: cdiDir, ttl: ttl}, nil
+	return &Manager{cdiDir: cdiDir, ttl: ttl, hmacKey: append([]byte(nil), key...)}, nil
 }
 
 // SpecPath returns the deterministic CDI file path for vendor.
@@ -108,7 +156,8 @@ func VendorKind(vendor model.VendorID) string {
 	}
 }
 
-// WriteVendorSpec renders a read-only CDI v0.6.0 specification for vendor from the node hardware tree.
+// WriteVendorSpec renders a read-only CDI v0.6.0 specification for vendor from tree,
+// signing ALL devices, mounts, freshness metadata, and hardware manifest digest with Agent HMAC!
 func (m *Manager) WriteVendorSpec(
 	vendor model.VendorID,
 	agentEpoch uint64,
@@ -121,9 +170,11 @@ func (m *Manager) WriteVendorSpec(
 	if tree == nil {
 		return "", errors.New("hardware tree is nil")
 	}
+	if agentEpoch == 0 {
+		return "", errors.New("agentEpoch must be > 0")
+	}
 	roOpts := []string{"ro", "nosuid", "nodev", "bind"}
 
-	// Validate caller-supplied shim mounts are strictly read-only.
 	safeMounts := make([]Mount, 0, len(shimMounts))
 	for _, mt := range shimMounts {
 		if !hasReadOnlyOption(mt.Options) {
@@ -158,7 +209,8 @@ func (m *Manager) WriteVendorSpec(
 		nodes := devNodesByUID[uid]
 		allDataNodes = append(allDataNodes, nodes...)
 		devices = append(devices, Device{
-			Name: fmt.Sprintf("%d", idx),
+			Name:        fmt.Sprintf("%d", idx),
+			Annotations: map[string]string{"kmockgpu.io/device-uid": uid},
 			ContainerEdits: ContainerEdits{
 				DeviceNodes: nodes,
 			},
@@ -166,6 +218,7 @@ func (m *Manager) WriteVendorSpec(
 	}
 
 	// Whitelisted management CDI entry mounts management view strictly READ-ONLY.
+	// NOTE (P2-01): NRI enforces ManagementWhitelist BEFORE allowing use of this entry!
 	mgmtEdits := ContainerEdits{
 		DeviceNodes: allDataNodes,
 	}
@@ -187,7 +240,14 @@ func (m *Manager) WriteVendorSpec(
 	spec := Spec{
 		CDIVersion: CDISpecVersion,
 		Kind:       VendorKind(vendor),
-		Devices:    devices,
+		Annotations: map[string]string{
+			AnnoAgentEpoch:     strconv.FormatUint(agentEpoch, 10),
+			AnnoRevision:       strconv.FormatUint(revision, 10),
+			AnnoGeneratedAt:    genAt.Format(time.RFC3339Nano),
+			AnnoExpiresAt:      expAt.Format(time.RFC3339Nano),
+			AnnoHardwareDigest: tree.ManifestDigest,
+		},
+		Devices: devices,
 		ContainerEdits: ContainerEdits{
 			Env: []string{
 				"KMOCKGPU_STRICT_ISOLATION=1",
@@ -198,17 +258,11 @@ func (m *Manager) WriteVendorSpec(
 		},
 	}
 
-	digest, err := computeSpecDigest(&spec)
+	mac, err := m.computeSpecHMAC(&spec)
 	if err != nil {
 		return "", err
 	}
-	spec.Annotations = map[string]string{
-		AnnoAgentEpoch:  strconv.FormatUint(agentEpoch, 10),
-		AnnoRevision:    strconv.FormatUint(revision, 10),
-		AnnoGeneratedAt: genAt.Format(time.RFC3339Nano),
-		AnnoExpiresAt:   expAt.Format(time.RFC3339Nano),
-		AnnoDigest:      digest,
-	}
+	spec.Annotations[AnnoHMAC] = mac
 
 	raw, err := json.MarshalIndent(spec, "", "  ")
 	if err != nil {
@@ -226,13 +280,13 @@ func (m *Manager) WriteVendorSpec(
 	return path, nil
 }
 
-// VerifySpec enforces E15 Fail-Closed CDI verification before any CDI-backed container injection:
-//   - Missing file -> ErrCDIMissing
-//   - Invalid JSON or SHA-256 mismatch -> ErrCDICorrupt
-//   - AgentEpoch mismatch -> ErrCDIStaleEpoch
-//   - Expired timestamp -> ErrCDIExpired
-//   - Any writable mount -> ErrCDIWritableMount
-func (m *Manager) VerifySpec(vendor model.VendorID, expectedEpoch uint64, now time.Time) (*Spec, error) {
+// VerifySpec enforces E15 Fail-Closed CDI verification with strict unknown-field rejection,
+// HMAC verification covering freshness metadata (expiresAt/agentEpoch/revision/hardwareDigest),
+// and strict now >= expiresAt expiry rejection (P0-09).
+func (m *Manager) VerifySpec(vendor model.VendorID, expectedEpoch uint64, expectedHardwareDigest string, now time.Time) (*Spec, error) {
+	if expectedEpoch == 0 {
+		return nil, fmt.Errorf("%w: expectedEpoch must be > 0", ErrCDIStaleEpoch)
+	}
 	path := m.SpecPath(vendor)
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -241,39 +295,49 @@ func (m *Manager) VerifySpec(vendor model.VendorID, expectedEpoch uint64, now ti
 		}
 		return nil, fmt.Errorf("%w: read %s: %v", ErrCDICorrupt, path, err)
 	}
+
+	// P0-09: Strict JSON decoding rejects unknown fields (e.g., attacker-injected OCI hooks)!
 	var spec Spec
-	if err := json.Unmarshal(raw, &spec); err != nil {
-		return nil, fmt.Errorf("%w: parse %s: %v", ErrCDICorrupt, path, err)
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&spec); err != nil {
+		return nil, fmt.Errorf("%w: strict parse %s: %v", ErrCDICorrupt, path, err)
 	}
-	if spec.Kind != VendorKind(vendor) {
-		return nil, fmt.Errorf("%w: kind mismatch (got %q, expected %q)", ErrCDICorrupt, spec.Kind, VendorKind(vendor))
+	if spec.Kind != VendorKind(vendor) || spec.CDIVersion != CDISpecVersion {
+		return nil, fmt.Errorf("%w: kind/version mismatch (got %q/%q)", ErrCDICorrupt, spec.Kind, spec.CDIVersion)
 	}
 
-	// 1. Verify integrity digest before trusting contents.
-	recordedDigest := spec.Annotations[AnnoDigest]
-	computedDigest, err := computeSpecDigest(&spec)
-	if err != nil || recordedDigest == "" || recordedDigest != computedDigest {
-		return nil, fmt.Errorf("%w: digest mismatch on %s", ErrCDICorrupt, path)
+	// 1. Verify Agent-keyed HMAC covering devices, edits, AND freshness annotations (P0-09)!
+	recordedMAC := spec.Annotations[AnnoHMAC]
+	computedMAC, err := m.computeSpecHMAC(&spec)
+	if err != nil || recordedMAC == "" || !hmac.Equal([]byte(recordedMAC), []byte(computedMAC)) {
+		return nil, fmt.Errorf("%w: HMAC mismatch on %s", ErrCDICorrupt, path)
 	}
 
 	// 2. Verify monotonic agentEpoch.
 	epochStr := spec.Annotations[AnnoAgentEpoch]
 	epoch, err := strconv.ParseUint(epochStr, 10, 64)
-	if err != nil || (expectedEpoch > 0 && epoch != expectedEpoch) {
+	if err != nil || epoch == 0 || epoch != expectedEpoch {
 		return nil, fmt.Errorf("%w: spec epoch=%q expected=%d", ErrCDIStaleEpoch, epochStr, expectedEpoch)
 	}
 
-	// 3. Verify freshness (ExpiresAt).
+	// 3. Verify HardwareTree ManifestDigest binding (R17: reject CDI/HardwareTree revision drift!).
+	if expectedHardwareDigest != "" && spec.Annotations[AnnoHardwareDigest] != expectedHardwareDigest {
+		return nil, fmt.Errorf("%w: hardware digest mismatch (spec=%q expected=%q)",
+			ErrCDIStaleRevision, spec.Annotations[AnnoHardwareDigest], expectedHardwareDigest)
+	}
+
+	// 4. Verify freshness (now >= expiresAt => EXPIRED).
 	expStr := spec.Annotations[AnnoExpiresAt]
 	expAt, err := time.Parse(time.RFC3339Nano, expStr)
 	if err != nil {
 		return nil, fmt.Errorf("%w: invalid expiresAt %q", ErrCDICorrupt, expStr)
 	}
-	if now.UTC().After(expAt) {
+	if !now.UTC().Before(expAt) {
 		return nil, fmt.Errorf("%w: expired at %s (now=%s)", ErrCDIExpired, expAt.Format(time.RFC3339), now.UTC().Format(time.RFC3339))
 	}
 
-	// 4. Verify zero writable mounts anywhere in the spec.
+	// 5. Verify zero writable mounts anywhere in the spec.
 	for _, mt := range spec.ContainerEdits.Mounts {
 		if !hasReadOnlyOption(mt.Options) {
 			return nil, fmt.Errorf("%w: %s", ErrCDIWritableMount, mt.ContainerPath)
@@ -297,15 +361,23 @@ func (m *Manager) RemoveAll() {
 	}
 }
 
-func computeSpecDigest(spec *Spec) (string, error) {
+// computeSpecHMAC signs the FULL canonical Spec including ALL freshness/revision annotations (except AnnoHMAC itself) (P0-09)!
+func (m *Manager) computeSpecHMAC(spec *Spec) (string, error) {
 	cp := *spec
-	cp.Annotations = nil // Digest covers everything outside Annotations.
+	cp.Annotations = make(map[string]string, len(spec.Annotations))
+	for k, v := range spec.Annotations {
+		if k == AnnoHMAC {
+			continue
+		}
+		cp.Annotations[k] = v
+	}
 	raw, err := json.Marshal(cp)
 	if err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:]), nil
+	mac := hmac.New(sha256.New, m.hmacKey)
+	_, _ = mac.Write(raw)
+	return hex.EncodeToString(mac.Sum(nil)), nil
 }
 
 func hasReadOnlyOption(opts []string) bool {

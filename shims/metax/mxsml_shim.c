@@ -14,9 +14,14 @@ const char *kmockgpu_mxsml_evidence_grade(void) {
 }
 
 int mxSmlInit(void) {
-    kmock_status_t st = kmock_client_init();
+    kmock_status_t st = kmock_client_init_vendor("metax");
     if (st == KMOCK_ERR_DRIVER_INIT_FAIL) return MXSML_ERROR_DRIVER_NOT_LOADED;
     return st == KMOCK_OK ? MXSML_SUCCESS : MXSML_ERROR_UNKNOWN;
+}
+
+int mxSmlShutdown(void) {
+    kmock_client_shutdown();
+    return MXSML_SUCCESS;
 }
 
 int mxSmlGetDeviceCount(unsigned int *count) {

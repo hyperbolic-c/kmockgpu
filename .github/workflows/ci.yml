@@ -78,6 +78,7 @@ jobs:
           rendered="$(helm template kmockgpu deploy/helm/kmockgpu -n kmockgpu-ci --no-hooks)"
           echo "$rendered" | grep -q "kind: ValidatingAdmissionPolicy"
           echo "$rendered" | grep -q "system:serviceaccount:kmockgpu-ci:kmockgpu-agent"
+          echo "$rendered" | grep -q "kmockgpu-management-whitelist"
           if echo "$rendered" | grep -q 'resources: \["pods"\]'; then
             echo "ERROR: default Helm values must NOT grant cluster-wide pods patch permission"
             exit 1
@@ -135,20 +136,22 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Build all C shims & verify SONAME + exported DCMI ABI symbols
+      - name: Build all C shims & verify SONAME + MindCluster DCMI ABI symbols
         run: |
           make -C shims clean all
           ls -lh shims/build/
           readelf -d shims/build/libdcmi.so | grep -q "SONAME.*libdcmi.so"
           readelf -d shims/build/libmockfs.so | grep -q "SONAME.*libmockfs.so"
-          nm -D --defined-only shims/build/libdcmi.so | grep -q "dcmi_init"
-          nm -D --defined-only shims/build/libdcmi.so | grep -q "dcmi_get_card_list"
-          nm -D --defined-only shims/build/libdcmi.so | grep -q "dcmi_get_device_health"
-          nm -D --defined-only shims/build/libdcmi.so | grep -q "dcmi_get_device_errorcode_v2"
-          nm -D --defined-only shims/build/libdcmi.so | grep -q "dcmi_get_device_memory_info_v3"
+          for sym in dcmi_init dcmi_get_card_list dcmi_get_device_num_in_card \
+                     dcmi_get_device_logic_id dcmi_get_card_id_device_id_from_logicid \
+                     dcmi_get_device_health dcmi_get_device_errorcode_v2 \
+                     dcmi_get_device_memory_info_v3 dcmi_get_device_hbm_info \
+                     dcmi_get_device_utilization_rate dcmi_get_device_chip_info_v2; do
+            nm -D --defined-only shims/build/libdcmi.so | grep -q " ${sym}$" || (echo "MISSING SYMBOL: ${sym}" && exit 1)
+          done
 
-      - name: Run Phase 2 live C-to-Go ABI, E11 & E15 test suite (-race)
-        run: go test -race -count=1 -v ./tests/phase2/...
+      - name: Run Phase 2 live C-to-Go ABI, E11, E15 & Codex regression tests (-race)
+        run: go test -race -count=1 -v ./tests/phase2/... ./tests/remediation/...
 
   kind-e2e:
     name: Kind Cluster Live E2E (Kubelet gRPC + VAP + 4-Vendor L1-A)
@@ -174,9 +177,10 @@ jobs:
           kind create cluster --name kmockgpu-e2e --wait 120s
           kubectl get nodes -o wide
 
-      - name: Build & load kmockgpu image into Kind
+      - name: Build & load kmockgpu image into Kind (verifying staged C shims inside image)
         run: |
           docker build -t kmockgpu:ci .
+          docker run --rm --entrypoint /bin/sh kmockgpu:ci -c "ls -lh /opt/kmockgpu/shims/ascend/libdcmi.so /opt/kmockgpu/shims/libmockfs/libmockfs.so"
           kind load docker-image kmockgpu:ci --name kmockgpu-e2e
 
       - name: Deploy kmockgpu via Helm with ValidatingAdmissionPolicy enabled

@@ -35,7 +35,10 @@ func main() {
 		dpDir            = flag.String("dp-dir", "/var/lib/kubelet/device-plugins", "Device plugin socket directory")
 		kubeletSock      = flag.String("kubelet-sock", "/var/lib/kubelet/device-plugins/kubelet.sock", "kubelet registration socket path")
 		nriSock          = flag.String("nri-sock", "/var/run/nri/nri.sock", "containerd NRI socket path for capability probing")
-		cdiDir           = flag.String("cdi-dir", "/var/run/cdi", "CDI specification output directory for NVIDIA L2")
+		cdiDir           = flag.String("cdi-dir", "/var/run/cdi", "CDI specification output directory for L2")
+		hwRoot           = flag.String("hw-root", "/var/lib/kmockgpu/hw", "Unified multi-vendor L2 hardware surface root")
+		shimRoot         = flag.String("shim-root", "/var/lib/kmockgpu/shims", "Host-staged vendor C shim root (libdcmi.so, libmockfs.so)")
+		podResourcesSock = flag.String("podresources-sock", "/var/lib/kubelet/pod-resources/kubelet.sock", "kubelet PodResources v1 socket path for AllocWatch")
 		mokkaDriverRoot  = flag.String("mokka-driver-root", "/var/lib/kmockgpu/mokka/driver", "Staged Mokka read-only driver root")
 		metricsAddr      = flag.String("metrics-addr", ":9400", "Unified L1 Exporter HTTP listen address")
 		uninstallTimeout = flag.Duration("uninstall-timeout", 10*time.Second, "Bounded timeout for graceful Revoke -> Discard uninstall")
@@ -79,6 +82,8 @@ func main() {
 		DevicePluginDir:       *dpDir,
 		KubeletSockPath:       *kubeletSock,
 		CDISpecDir:            *cdiDir,
+		HardwareRoot:          *hwRoot,
+		ShimRoot:              *shimRoot,
 		MokkaDriverRoot:       *mokkaDriverRoot,
 		Profile:               prof,
 		NodeProbe:             inject.OSNodeProbe{NRISockPath: *nriSock, KubeletSockPath: *kubeletSock},
@@ -147,7 +152,54 @@ func main() {
 
 	go nodeAgent.DevicePluginManager().WatchKubeletRestart(ctx, 500*time.Millisecond)
 
-	// P1-06: Periodically renew active snapshots so long-running healthy workloads never expire at 30s!
+	// P0-05: Periodic Ticket TTL reaper prevents permanent quota leaks when a kubelet Allocate() never binds!
+	go func() {
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if reaped := nodeAgent.ReapExpiredTickets(time.Now().UTC()); reaped > 0 {
+					log.Printf("reaped %d expired AllocationTicket(s)", reaped)
+				}
+			}
+		}
+	}()
+
+	// P0-01 / P0-05: Production PodResources v1 -> MultiSourceAllocWatch + Ticket reconciliation loop!
+	if *clusterMode && *podResourcesSock != "" {
+		go func() {
+			prClient := &kube.PodResourcesClient{SockPath: *podResourcesSock, Timeout: 3 * time.Second}
+			ticker := time.NewTicker(5 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					if _, err := os.Stat(*podResourcesSock); err != nil {
+						continue
+					}
+					obs, err := prClient.ListObservations(ctx)
+					if err != nil {
+						continue
+					}
+					if aw := nodeAgent.AllocWatch(); aw != nil {
+						aw.IngestPodResources(obs)
+						for _, set := range aw.MergedSnapshot() {
+							for _, ent := range set.Entries {
+								_, _ = nodeAgent.BindTicketByDevices(ctx, set.PodUID, set.Namespace, set.PodName, set.ContainerName, ent.ResourceName, []string{ent.DeviceUID})
+							}
+						}
+					}
+				}
+			}
+		}()
+	}
+
+	// P1-06 / P0-01: Periodically renew active UDS snapshots AND signed CDI specs before TTL expiry!
 	go func() {
 		ticker := time.NewTicker(10 * time.Second)
 		defer ticker.Stop()
@@ -164,11 +216,19 @@ func main() {
 						BusPresent:           d.BusPresent,
 						DriverInitFailed:     d.DriverInitFailed,
 						FaultCodes:           append([]string(nil), d.ActiveFaultCodes...),
+						Model:                d.Model,
+						PhysicalCardID:       d.Identity.PhysicalCardID,
+						CardLocalID:          d.Identity.CardLocalID,
+						LogicalIndex:         d.Identity.LogicalIndex,
+						AllocatedMemoryBytes: d.AllocatedMemoryBytes,
 						TemperatureMilliC:    d.TemperatureMilliC,
 						PowerUsageMilliWatts: d.PowerUsageMilliWatts,
 					}
 				}
 				nodeAgent.UDSServer().RenewActiveSnapshots(hmap)
+				if rerr := nodeAgent.RenewCDISpecs(); rerr != nil {
+					log.Printf("WARNING: renew CDI specs failed: %v", rerr)
+				}
 			}
 		}
 	}()
@@ -195,10 +255,14 @@ func main() {
 
 	<-ctx.Done()
 	log.Println("kmockgpu-agent shutting down: executing graceful Revoke -> Discard...")
+	// P2-02: Isolate HTTP shutdown timeout (2s) from graceful Uninstall timeout so HTTP requests cannot starve cleanup!
+	httpCtx, httpCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_ = srv.Shutdown(httpCtx)
+	httpCancel()
+
 	uninstCtx, cancel := context.WithTimeout(context.Background(), *uninstallTimeout)
 	defer cancel()
 
-	_ = srv.Shutdown(uninstCtx)
 	warnings, err := nodeAgent.Uninstall(uninstCtx)
 	for _, w := range warnings {
 		log.Printf("WARNING: %s", w)
@@ -209,9 +273,9 @@ func main() {
 	log.Println("kmockgpu-agent cleanly uninstalled.")
 }
 
-// runPreDeleteDrain runs inside a Helm pre-delete hook BEFORE Helm tears down RBAC & VAP (E17):
-// it deletes the agent DaemonSet first and waits for every agent Pod to receive SIGTERM and complete
-// its node-scoped RemoveManagedMetadata & socket/CDI revocation while its bound SA token is still valid.
+// runPreDeleteDrain runs inside a Helm pre-delete hook BEFORE Helm tears down RBAC & VAP (E17, P2-02, P2-03):
+// records target DaemonSet UID & Pod statuses, deletes the DaemonSet with UID precondition, waits for all
+// agent Pods to terminate, and detects non-zero/crashed agent exits rather than blindly claiming clean uninstall!
 func runPreDeleteDrain(ctx context.Context, kubeconfig, namespace, daemonSetName, podSelector string, timeout time.Duration) error {
 	if namespace == "" {
 		return errors.New("--namespace is required for --pre-delete-drain")
@@ -226,12 +290,22 @@ func runPreDeleteDrain(ctx context.Context, kubeconfig, namespace, daemonSetName
 	drainCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	if err := cs.AppsV1().DaemonSets(namespace).Delete(drainCtx, daemonSetName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+	// P2-03: Fetch target DaemonSet UID for safe delete precondition (prevents deleting an unrelated release's DS!).
+	var delOpts metav1.DeleteOptions
+	if ds, gerr := cs.AppsV1().DaemonSets(namespace).Get(drainCtx, daemonSetName, metav1.GetOptions{}); gerr == nil {
+		uid := ds.UID
+		delOpts.Preconditions = &metav1.Preconditions{UID: &uid}
+	} else if !apierrors.IsNotFound(gerr) {
+		return fmt.Errorf("get daemonset %s/%s: %w", namespace, daemonSetName, gerr)
+	}
+
+	if err := cs.AppsV1().DaemonSets(namespace).Delete(drainCtx, daemonSetName, delOpts); err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("delete daemonset %s/%s: %w", namespace, daemonSetName, err)
 	}
-	log.Printf("pre-delete drain: deleted daemonset %s/%s; waiting for agent pods (%s) to terminate cleanly...",
+	log.Printf("pre-delete drain: deleted daemonset %s/%s; waiting for agent pods (%s) to terminate...",
 		namespace, daemonSetName, podSelector)
 
+	hadNonZeroExit := make(map[string]int32)
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -239,8 +313,18 @@ func runPreDeleteDrain(ctx context.Context, kubeconfig, namespace, daemonSetName
 		if err != nil {
 			return fmt.Errorf("list agent pods in %s: %w", namespace, err)
 		}
+		for _, p := range pods.Items {
+			for _, cs := range p.Status.ContainerStatuses {
+				if cs.Name == "agent" && cs.State.Terminated != nil && cs.State.Terminated.ExitCode != 0 {
+					hadNonZeroExit[p.Spec.NodeName] = cs.State.Terminated.ExitCode
+				}
+			}
+		}
 		if len(pods.Items) == 0 {
-			log.Printf("pre-delete drain: all kmockgpu-agent pods cleanly uninstalled.")
+			if len(hadNonZeroExit) > 0 {
+				return fmt.Errorf("pre-delete drain: agent pod(s) exited non-zero during uninstall (cleanup-unknown on nodes %v)", hadNonZeroExit)
+			}
+			log.Printf("pre-delete drain: all kmockgpu-agent pods terminated cleanly.")
 			return nil
 		}
 		select {

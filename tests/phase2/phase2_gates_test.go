@@ -189,11 +189,12 @@ func TestPhase2_MetaXWholeCardAndSGPUFullClosure(t *testing.T) {
 	// 3. Full two-Pod shared-card sGPU HAMi transaction + multi-container preservation + UDS isolation!
 	card0 := view.Groups["metax-c500-sgpu-pool"].Devices[0]
 	store.PutPod(&ledger.PodState{
-		UID:       "pod-mx-multi",
-		Namespace: "default",
-		Name:      "mx-multi",
-		NodeName:  "worker-mx",
-		Phase:     "Pending",
+		UID:            "pod-mx-multi",
+		Namespace:      "default",
+		Name:           "mx-multi",
+		NodeName:       "worker-mx",
+		Phase:          "Pending",
+		ContainerNames: []string{"ctr-a", "ctr-b"},
 		Annotations: map[string]string{
 			"hami.io/vgpu-node":      "worker-mx",
 			metax.AnnoSGPUQoS:        metax.QoSBurstShare,
@@ -207,7 +208,7 @@ func TestPhase2_MetaXWholeCardAndSGPUFullClosure(t *testing.T) {
 		PodName:       "mx-multi",
 		ContainerName: "ctr-a",
 		ResourceName:  metax.DefaultSGPUResource,
-		DeviceIDs:     []string{card0.Identity.UID},
+		DeviceIDs:     []string{"sgpu-0-0"},
 	})
 	if err != nil {
 		t.Fatalf("Allocate ctr-a failed: %v", err)
@@ -226,7 +227,7 @@ func TestPhase2_MetaXWholeCardAndSGPUFullClosure(t *testing.T) {
 		PodName:       "mx-multi",
 		ContainerName: "ctr-b",
 		ResourceName:  metax.DefaultSGPUResource,
-		DeviceIDs:     []string{card0.Identity.UID},
+		DeviceIDs:     []string{"sgpu-0-1"},
 	})
 	if err != nil {
 		t.Fatalf("Allocate ctr-b failed: %v", err)
@@ -355,7 +356,7 @@ func TestPhase2_KunlunWholeCardAndVXPUFullClosure(t *testing.T) {
 		PodName:       "kl-job",
 		ContainerName: "worker",
 		ResourceName:  kunlun.VXPUResource,
-		DeviceIDs:     []string{devs[0].Identity.UID},
+		DeviceIDs:     []string{"vx-0-0"},
 	})
 	if err != nil {
 		t.Fatalf("Kunlun vXPU Allocate failed: %v", err)
@@ -487,7 +488,7 @@ func TestPhase2_E11_DriverInitFailAndRealAscendDCMICShim(t *testing.T) {
 	if runtime.GOOS == "darwin" {
 		shlibExt = "dylib"
 	}
-	libDCMI := filepath.Join(shimsDir, "build", "libdcmi."+shlibExt)
+	libDCMI := filepath.Join(shimsDir, "build", "libdcmi_test."+shlibExt)
 	abiTestBin := filepath.Join(shimsDir, "build", "dcmi_abi_test")
 
 	prof, err := v1alpha1.LoadProfile("../../profiles/ascend-l2-dcmi.yaml")
@@ -556,6 +557,7 @@ func TestPhase2_E11_DriverInitFailAndRealAscendDCMICShim(t *testing.T) {
 			"KMOCKGPU_SCOPE="+scope,
 			"KMOCKGPU_STATE_SOCK="+sock,
 			"KMOCKGPU_SNAPSHOT_PATH="+snap,
+			"KMOCKGPU_EXPECT_MEM_MB=16384",
 		)
 		out, err := cmd.CombinedOutput()
 		if err != nil {

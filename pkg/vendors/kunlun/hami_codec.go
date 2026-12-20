@@ -187,8 +187,32 @@ func (c *WholeXPUHAMiCodec) EncodeAllocationFailure(txKey string, cause error) (
 	}, nil
 }
 
-func (c *WholeXPUHAMiCodec) ParsePending(pod *ledger.PodState, _ string) (*ledger.PendingSpec, string, error) {
-	return parseKunlunPending(pod, c.cfg.ResourceName, AnnoKunlunToAllocate, AnnoKunlunAllocated)
+func (c *WholeXPUHAMiCodec) ParsePending(pod *ledger.PodState, containerName string) (*ledger.PendingSpec, string, error) {
+	spec, raw, err := parseKunlunPending(pod, containerName, c.cfg.ResourceName, AnnoKunlunToAllocate, AnnoKunlunAllocated, false, 0)
+	if err != nil {
+		return nil, "", err
+	}
+	// P1-11: Enforce baidu.com/use-gpuuuid & nouse-gpuuuid directly against pending entries!
+	if err := ValidateUUIDFilters(pod.Annotations[AnnoUseXPUUUID], pod.Annotations[AnnoNoUseXPUUUID]); err != nil {
+		return nil, "", err
+	}
+	useSet := parseCSVSet(pod.Annotations[AnnoUseXPUUUID])
+	noUseSet := parseCSVSet(pod.Annotations[AnnoNoUseXPUUUID])
+	indices := make([]int, 0, len(spec.Entries))
+	for i, e := range spec.Entries {
+		if len(useSet) > 0 && !useSet[e.VendorUUID] {
+			return nil, "", fmt.Errorf("pending XPU %q rejected by %s allowlist", e.VendorUUID, AnnoUseXPUUUID)
+		}
+		if noUseSet[e.VendorUUID] {
+			return nil, "", fmt.Errorf("pending XPU %q rejected by %s denylist", e.VendorUUID, AnnoNoUseXPUUUID)
+		}
+		indices = append(indices, i)
+	}
+	// P1-11: Deliver BAIDU_COM_DEVICE_IDX into container AllocateResponse env!
+	spec.ExtraEnv = map[string]string{
+		EnvBaiduDeviceIdx: EncodeBaiduDeviceIdx(indices),
+	}
+	return spec, raw, nil
 }
 
 func (c *WholeXPUHAMiCodec) EncodeAllocated(spec *ledger.PendingSpec) string {
@@ -344,8 +368,12 @@ func (c *VXPUHAMiCodec) EncodeAllocationFailure(txKey string, cause error) (vend
 	}, nil
 }
 
-func (c *VXPUHAMiCodec) ParsePending(pod *ledger.PodState, _ string) (*ledger.PendingSpec, string, error) {
-	return parseKunlunPending(pod, VXPUResource, AnnoXPUToAllocate, AnnoXPUAllocated)
+func (c *VXPUHAMiCodec) ParsePending(pod *ledger.PodState, containerName string) (*ledger.PendingSpec, string, error) {
+	// P1-12: Enforce vXPU vs SR-IOV VF isolation AND memory granularity directly in transaction path!
+	if mode := strings.ToLower(strings.TrimSpace(pod.Annotations[AnnoVXPUPartitionMode])); mode != "" && mode != PartitionModeVXPU {
+		return nil, "", fmt.Errorf("kunlun vxpu transaction rejects partition-mode=%q (never conflate SR-IOV VF with vXPU)", mode)
+	}
+	return parseKunlunPending(pod, containerName, VXPUResource, AnnoXPUToAllocate, AnnoXPUAllocated, true, c.cfg.MemoryGranularityMiB)
 }
 
 func (c *VXPUHAMiCodec) EncodeAllocated(spec *ledger.PendingSpec) string {
@@ -387,7 +415,7 @@ func consumeKunlunSegments(pod vendors.PodView, containerName, resName, toAllocK
 	}
 	consumed := segments[0]
 	remaining := segments[1:]
-	entries, err := parseKunlunHAMiSegment(resName, consumed)
+	entries, err := parseKunlunHAMiSegment(resName, consumed, resName == VXPUResource, 0)
 	if err != nil {
 		return vendors.PendingAllocation{}, vendors.MetadataPatch{}, err
 	}
@@ -411,7 +439,24 @@ func consumeKunlunSegments(pod vendors.PodView, containerName, resName, toAllocK
 	}, patch, nil
 }
 
-func parseKunlunPending(pod *ledger.PodState, resName, toAllocKey, allocKey string) (*ledger.PendingSpec, string, error) {
+func selectKunlunPositionalSegment(segments []string, containerNames []string, containerName string) (consumed string, remaining []string) {
+	idx := 0
+	if containerName != "" && len(containerNames) == len(segments) {
+		for i, cname := range containerNames {
+			if cname == containerName {
+				idx = i
+				break
+			}
+		}
+	}
+	consumed = segments[idx]
+	remaining = make([]string, 0, len(segments)-1)
+	remaining = append(remaining, segments[:idx]...)
+	remaining = append(remaining, segments[idx+1:]...)
+	return consumed, remaining
+}
+
+func parseKunlunPending(pod *ledger.PodState, containerName, resName, toAllocKey, allocKey string, isVXPU bool, granularityMiB int64) (*ledger.PendingSpec, string, error) {
 	if targetNode := strings.TrimSpace(pod.Annotations["hami.io/vgpu-node"]); targetNode != "" && pod.NodeName != "" && targetNode != pod.NodeName {
 		return nil, "", fmt.Errorf("pod %s hami.io/vgpu-node=%q does not match node %q", pod.UID, targetNode, pod.NodeName)
 	}
@@ -423,12 +468,13 @@ func parseKunlunPending(pod *ledger.PodState, resName, toAllocKey, allocKey stri
 	if len(segments) == 0 {
 		return nil, "", fmt.Errorf("empty pending segments in %q", toAllocKey)
 	}
-	consumed := segments[0]
+	// P1-08: Positional container segment lookup prevents out-of-order multi-container swap!
+	consumed, remList := selectKunlunPositionalSegment(segments, pod.ContainerNames, containerName)
 	remaining := ""
-	if len(segments) > 1 {
-		remaining = strings.Join(segments[1:], ";") + ";"
+	if len(remList) > 0 {
+		remaining = strings.Join(remList, ";") + ";"
 	}
-	entries, err := parseKunlunHAMiSegment(resName, consumed)
+	entries, err := parseKunlunHAMiSegment(resName, consumed, isVXPU, granularityMiB)
 	if err != nil {
 		return nil, "", err
 	}
@@ -452,7 +498,7 @@ func splitNonEmptyKunlunSegments(raw string) []string {
 	return out
 }
 
-func parseKunlunHAMiSegment(resName, seg string) ([]model.AllocationEntry, error) {
+func parseKunlunHAMiSegment(resName, seg string, isVXPU bool, granularityMiB int64) ([]model.AllocationEntry, error) {
 	const maxSafeMiB = uint64(1 << 40)
 	var entries []model.AllocationEntry
 	for _, item := range strings.Split(seg, ":") {
@@ -461,26 +507,34 @@ func parseKunlunHAMiSegment(resName, seg string) ([]model.AllocationEntry, error
 			continue
 		}
 		fields := strings.Split(item, ",")
-		if len(fields) < 4 {
-			return nil, fmt.Errorf("malformed KunlunXin HAMi entry %q", item)
+		if len(fields) != 4 {
+			return nil, fmt.Errorf("malformed KunlunXin HAMi entry %q (expected exactly 4 fields)", item)
 		}
+		devID := strings.TrimSpace(fields[0])
+		if devID == "" {
+			return nil, fmt.Errorf("empty device ID in KunlunXin HAMi entry %q", item)
+		}
+		// P1-13: Exact vendor tag validation (no loose strings.Contains!).
 		vendorTag := strings.ToUpper(strings.TrimSpace(fields[1]))
-		if !strings.Contains(vendorTag, "XPU") && !strings.Contains(vendorTag, "KUNLUN") {
+		if vendorTag != "XPU" && vendorTag != "KUNLUN-XPU" && vendorTag != "KUNLUNXIN" {
 			return nil, fmt.Errorf("vendor mismatch in KunlunXin HAMi entry %q (got %q)", item, fields[1])
 		}
 		memMiB, err := strconv.ParseUint(strings.TrimSpace(fields[2]), 10, 64)
 		if err != nil || memMiB == 0 || memMiB > maxSafeMiB {
 			return nil, fmt.Errorf("invalid KunlunXin HAMi memory %q", fields[2])
 		}
+		if isVXPU && granularityMiB > 1 && int64(memMiB)%granularityMiB != 0 {
+			return nil, fmt.Errorf("vXPU memory %d MiB violates partition granularity %d MiB", memMiB, granularityMiB)
+		}
 		corePct, err := strconv.ParseInt(strings.TrimSpace(fields[3]), 10, 64)
-		if err != nil || corePct < 0 || corePct > 100 {
-			return nil, fmt.Errorf("invalid KunlunXin HAMi core %q (must be 0..100)", fields[3])
+		if err != nil || corePct <= 0 || corePct > 100 {
+			return nil, fmt.Errorf("invalid KunlunXin HAMi core %q (must be 1..100)", fields[3])
 		}
 		entries = append(entries, model.AllocationEntry{
 			Vendor:             model.VendorKunlunXin,
 			ResourceName:       resName,
-			DeviceUID:          strings.TrimSpace(fields[0]),
-			VendorUUID:         strings.TrimSpace(fields[0]),
+			DeviceUID:          devID,
+			VendorUUID:         devID,
 			MemoryBytes:        memMiB * model.MiB,
 			ComputeBasisPoints: corePct * 100,
 			Source:             model.AllocationSourceHAMi,

@@ -27,8 +27,11 @@ profile:
 paths:
   runRoot: /run/kmockgpu
   stateRoot: /var/lib/kmockgpu/state
+  hwRoot: /var/lib/kmockgpu/hw
+  shimRoot: /var/lib/kmockgpu/shims
   devicePluginDir: /var/lib/kubelet/device-plugins
   kubeletSock: /var/lib/kubelet/device-plugins/kubelet.sock
+  podResourcesDir: /var/lib/kubelet/pod-resources
   cdiDir: /var/run/cdi
   mokkaDriverRoot: /var/lib/kmockgpu/mokka/driver
 

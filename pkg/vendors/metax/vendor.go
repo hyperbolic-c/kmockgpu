@@ -88,14 +88,116 @@ func (p *Plugin) BuildInventory(node model.NodeMeta, group v1alpha1.AcceleratorG
 func (p *Plugin) BuildResources(view model.ImmutableView) ([]model.ResourceSpec, error) {
 	var specs []model.ResourceSpec
 	for name, group := range p.groups {
-		if _, ok := view.Groups[name]; !ok {
+		inv, ok := view.Groups[name]
+		if !ok {
 			continue
 		}
-		resName, owned := vendors.KmockOwnedWholeCardResource(group, DefaultWholeCardResource)
-		if !owned {
+		ownedRes := make(map[string]bool)
+		for _, r := range group.OwnershipPlan.Resources {
+			if r.Publisher == ownership.PublisherKmockGPU {
+				ownedRes[r.ResourceName] = true
+			}
+		}
+
+		// Whole-card mode (metax-tech.com/gpu)
+		if ownedRes[DefaultWholeCardResource] || len(group.OwnershipPlan.Resources) == 0 {
+			specs = append(specs, vendors.BuildWholeCardResourceSpec(view, group, DefaultWholeCardResource))
 			continue
 		}
-		specs = append(specs, vendors.BuildWholeCardResourceSpec(view, group, resName))
+
+		// P0-04: Full MetaX sGPU resource registration (primary sgpu + secondary vcore & vmemory)!
+		if ownedRes[DefaultSGPUResource] {
+			const defaultSplit = 16
+			var sgpuDevs []model.ResourceDevice
+			for _, d := range inv.Devices {
+				if !d.BusPresent {
+					continue
+				}
+				var numa []int64
+				if group.Resources.Registration.IncludeTopology {
+					numa = []int64{int64(d.Identity.NUMANode)}
+				}
+				for s := range defaultSplit {
+					sgpuDevs = append(sgpuDevs, model.ResourceDevice{
+						KubeletDevID:   fmt.Sprintf("sgpu-%d-%d", d.Identity.PhysicalIndex, s),
+						OwnerDeviceUID: d.Identity.UID,
+						Healthy:        d.Healthy,
+						NUMANodes:      numa,
+					})
+				}
+			}
+			specs = append(specs, model.ResourceSpec{
+				Vendor:               model.VendorMetaX,
+				GroupName:            group.Name,
+				ResourceName:         DefaultSGPUResource,
+				Devices:              sgpuDevs,
+				MaxListAndWatchBytes: group.Resources.Registration.MaxListAndWatchBytes,
+				IncludeTopology:      group.Resources.Registration.IncludeTopology,
+			})
+		}
+
+		if ownedRes[ResourceSGPUVCore] {
+			var vcoreDevs []model.ResourceDevice
+			for _, d := range inv.Devices {
+				if !d.BusPresent {
+					continue
+				}
+				var numa []int64
+				if group.Resources.Registration.IncludeTopology {
+					numa = []int64{int64(d.Identity.NUMANode)}
+				}
+				for u := range 100 {
+					vcoreDevs = append(vcoreDevs, model.ResourceDevice{
+						KubeletDevID:   fmt.Sprintf("vc-%d-%d", d.Identity.PhysicalIndex, u),
+						OwnerDeviceUID: d.Identity.UID,
+						Healthy:        d.Healthy,
+						NUMANodes:      numa,
+					})
+				}
+			}
+			specs = append(specs, model.ResourceSpec{
+				Vendor:               model.VendorMetaX,
+				GroupName:            group.Name,
+				ResourceName:         ResourceSGPUVCore,
+				Devices:              vcoreDevs,
+				MaxListAndWatchBytes: group.Resources.Registration.MaxListAndWatchBytes,
+				IncludeTopology:      group.Resources.Registration.IncludeTopology,
+			})
+		}
+
+		if ownedRes[ResourceSGPUVMemory] {
+			var vmemDevs []model.ResourceDevice
+			for _, d := range inv.Devices {
+				if !d.BusPresent {
+					continue
+				}
+				var numa []int64
+				if group.Resources.Registration.IncludeTopology {
+					numa = []int64{int64(d.Identity.NUMANode)}
+				}
+				// MetaX sGPU vmemory unit is 1 GiB (bare integer GiB per §3.3).
+				gibUnits := int(d.AllocatableMemBytes / model.GiB)
+				if gibUnits < 1 {
+					gibUnits = 1
+				}
+				for u := range gibUnits {
+					vmemDevs = append(vmemDevs, model.ResourceDevice{
+						KubeletDevID:   fmt.Sprintf("vm-%d-%d", d.Identity.PhysicalIndex, u),
+						OwnerDeviceUID: d.Identity.UID,
+						Healthy:        d.Healthy,
+						NUMANodes:      numa,
+					})
+				}
+			}
+			specs = append(specs, model.ResourceSpec{
+				Vendor:               model.VendorMetaX,
+				GroupName:            group.Name,
+				ResourceName:         ResourceSGPUVMemory,
+				Devices:              vmemDevs,
+				MaxListAndWatchBytes: group.Resources.Registration.MaxListAndWatchBytes,
+				IncludeTopology:      group.Resources.Registration.IncludeTopology,
+			})
+		}
 	}
 	return specs, nil
 }

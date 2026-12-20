@@ -24,15 +24,18 @@ type NodeLock struct {
 
 // PodState represents the Kubernetes API server view of a Pod used during HAMi allocation & recovery.
 type PodState struct {
-	UID            string
-	Namespace      string
-	Name           string
-	NodeName       string
-	Phase          string // Pending | Running | Failed | Succeeded
-	Deleted        bool
-	ContainerReady map[string]bool
-	Annotations    map[string]string
-	CreatedAt      time.Time
+	UID             string
+	Namespace       string
+	Name            string
+	NodeName        string
+	ServiceAccount  string
+	Phase           string // Pending | Running | Failed | Succeeded
+	Deleted         bool
+	ContainerNames  []string
+	ContainerLimits map[string]map[string]string // containerName -> resourceName -> quantity string
+	ContainerReady  map[string]bool
+	Annotations     map[string]string
+	CreatedAt       time.Time
 }
 
 // Clone deep-copies PodState for thread-safe simulation.
@@ -41,6 +44,7 @@ func (p *PodState) Clone() *PodState {
 		return nil
 	}
 	cp := *p
+	cp.ContainerNames = append([]string(nil), p.ContainerNames...)
 	cp.Annotations = make(map[string]string, len(p.Annotations))
 	for k, v := range p.Annotations {
 		cp.Annotations[k] = v
@@ -48,6 +52,16 @@ func (p *PodState) Clone() *PodState {
 	cp.ContainerReady = make(map[string]bool, len(p.ContainerReady))
 	for k, v := range p.ContainerReady {
 		cp.ContainerReady[k] = v
+	}
+	if len(p.ContainerLimits) > 0 {
+		cp.ContainerLimits = make(map[string]map[string]string, len(p.ContainerLimits))
+		for c, lims := range p.ContainerLimits {
+			m := make(map[string]string, len(lims))
+			for rk, rv := range lims {
+				m[rk] = rv
+			}
+			cp.ContainerLimits[c] = m
+		}
 	}
 	return &cp
 }
@@ -95,6 +109,7 @@ type PendingSpec struct {
 	ConsumedSegment     string            // Exact container segment being consumed
 	RemainingToAllocate string            // Remaining container segments ("" => remove ToAllocateKey)
 	ExtraSetAnnotations map[string]string // Optional vendor runtime annotations (e.g., hami.io/vgpu-time, predicate-time)
+	ExtraEnv            map[string]string // Optional container env vars (e.g., BAIDU_COM_DEVICE_IDX)
 }
 
 // PendingParser decodes a Pod's pending HAMi annotation for a container.
@@ -141,13 +156,23 @@ type TxCoordinator struct {
 	wal      *WAL
 	parser   PendingParser
 
-	txs         map[string]*txRecord            // txKey -> txRecord
-	setsByUID   map[string]*model.AllocationSet // setUID -> AllocationSet
-	revision    uint64
-	allocRoot   string
-	crashPoint  CrashPoint
-	crashHook   func(CrashPoint) // Optional hook (e.g. os.Exit / SIGKILL self in subprocess test)
-	secondaryOf map[string]bool
+	txs                map[string]*txRecord            // txKey -> txRecord
+	setsByUID          map[string]*model.AllocationSet // setUID -> AllocationSet
+	revision           uint64
+	allocRoot          string
+	crashPoint         CrashPoint
+	crashHook          func(CrashPoint) // Optional hook (e.g. os.Exit / SIGKILL self in subprocess test)
+	secondaryOf        map[string]bool
+	preCommitValidator func(entries []model.AllocationEntry) ([]model.AllocationEntry, error)
+}
+
+// SetPreCommitValidator registers a hook run BEFORE Pod annotation consumption or WALCommitted (P0-07):
+// resolves VendorUUID -> canonical DeviceUID, validates health & quota availability, and prevents
+// consuming Pod annotations for unhealthy/over-quota devices!
+func (c *TxCoordinator) SetPreCommitValidator(fn func(entries []model.AllocationEntry) ([]model.AllocationEntry, error)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.preCommitValidator = fn
 }
 
 // NewTxCoordinator initializes a coordinator from a WAL file and replays prior records.
@@ -422,10 +447,13 @@ func (c *TxCoordinator) Allocate(_ context.Context, call AllocateCall) (Allocate
 		return AllocateResponse{}, fmt.Errorf("resource %q is not managed by this coordinator", call.ResourceName)
 	}
 
-	// 1. Locate the unique target Pod (either via explicit PodUID or pending HAMi annotations on this node).
-	pod, pendingSpec, txKey, committed, err := c.resolveTargetPodLocked(call)
+	// 1. Locate the unique target Pod & ContainerName (recovering ContainerName for PodUID-less kubelet RPCs, P0-05).
+	pod, pendingSpec, txKey, committed, resolvedCtr, err := c.resolveTargetPodLocked(call)
 	if err != nil {
 		return AllocateResponse{}, err
+	}
+	if call.ContainerName == "" && resolvedCtr != "" {
+		call.ContainerName = resolvedCtr
 	}
 
 	// 2. Check if this transaction already committed (either primary ran earlier, or kubelet retried after recovery).
@@ -463,6 +491,16 @@ func (c *TxCoordinator) Allocate(_ context.Context, call AllocateCall) (Allocate
 		}, nil
 	}
 
+	// P0-07: Validate & canonicalize DeviceUIDs, health, and quota BEFORE touching Pod annotations or WAL!
+	committedEntries := append([]model.AllocationEntry(nil), pendingSpec.Entries...)
+	if c.preCommitValidator != nil {
+		validated, verr := c.preCommitValidator(committedEntries)
+		if verr != nil {
+			return AllocateResponse{}, fmt.Errorf("pre-commit allocation validation failed: %w", verr)
+		}
+		committedEntries = validated
+	}
+
 	// 4. Primary resource commit path: acquire node lock, journal 4-point WAL, consume annotation ONCE, commit, unlock.
 	lock, err := c.store.AcquireNodeLock(c.nodeName, pod.UID)
 	if err != nil {
@@ -493,7 +531,7 @@ func (c *TxCoordinator) Allocate(_ context.Context, call AllocateCall) (Allocate
 		ContainerName: call.ContainerName,
 		Generation:    1,
 		TxKey:         txKey,
-		Entries:       append([]model.AllocationEntry(nil), pendingSpec.Entries...),
+		Entries:       committedEntries,
 		Phase:         model.AllocationPhaseAllocating,
 		Revision:      c.revision,
 	}
@@ -606,41 +644,55 @@ func (c *TxCoordinator) Allocate(_ context.Context, call AllocateCall) (Allocate
 	}
 	lockReleased = true
 
+	envOut := map[string]string{"KMOCKGPU_ALLOCATION_SET": allocSet.UID}
+	for k, v := range pendingSpec.ExtraEnv {
+		envOut[k] = v
+	}
 	return AllocateResponse{
 		TxKey:              txKey,
 		AllocationSetUID:   allocSet.UID,
 		IsPrimary:          true,
 		MountSourceDir:     fmt.Sprintf("%s/%s", c.allocRoot, allocSet.UID),
 		MountTargetDir:     "/run/kmockgpu/allocation",
-		Env:                map[string]string{"KMOCKGPU_ALLOCATION_SET": allocSet.UID},
+		Env:                envOut,
 		ConsumedAnnotation: true,
 	}, nil
 }
 
-func (c *TxCoordinator) resolveTargetPodLocked(call AllocateCall) (*PodState, *PendingSpec, string, *txRecord, error) {
+func (c *TxCoordinator) resolveTargetPodLocked(call AllocateCall) (*PodState, *PendingSpec, string, *txRecord, string, error) {
 	if call.PodUID != "" {
 		pod, ok := c.store.GetPod(call.PodUID)
 		if !ok {
-			return nil, nil, "", nil, fmt.Errorf("pod %q not found", call.PodUID)
+			return nil, nil, "", nil, "", fmt.Errorf("pod %q not found", call.PodUID)
+		}
+		ctrName := call.ContainerName
+		if ctrName == "" {
+			resolved, rerr := c.inferPendingContainerNameLocked(pod, call.ResourceName)
+			if rerr != nil {
+				return nil, nil, "", nil, "", rerr
+			}
+			ctrName = resolved
 		}
 		// Check if already committed for this pod+container (secondary arriving after primary consumed pending anno, or retry).
-		if committed := c.findCommittedForPodContainerLocked(pod.UID, call.ContainerName); committed != nil {
+		if committed := c.findCommittedForPodContainerLocked(pod.UID, ctrName); committed != nil {
 			spec := &PendingSpec{Entries: committed.AllocationSet.Entries}
-			return pod, spec, committed.TxKey, committed, nil
+			return pod, spec, committed.TxKey, committed, ctrName, nil
 		}
-		spec, raw, err := c.parser.ParsePending(pod, call.ContainerName)
+		spec, raw, err := c.parser.ParsePending(pod, ctrName)
 		if err != nil {
-			return nil, nil, "", nil, err
+			return nil, nil, "", nil, "", err
 		}
-		txKey := model.ComputeTxKey(pod.UID, call.ContainerName, sha256Hex(raw))
-		return pod, spec, txKey, nil, nil
+		txKey := model.ComputeTxKey(pod.UID, ctrName, sha256Hex(raw))
+		return pod, spec, txKey, nil, ctrName, nil
 	}
 
-	// Kubelet AllocateRequest has no PodUID: scan pending pods on this node matching container.
+	// Kubelet AllocateRequest has no PodUID or ContainerName (P0-05):
+	// scan pending pods on this node AND resolve exact ContainerName from PodSpec limits!
 	candidates := c.store.ListPendingPods(c.nodeName)
 	var matched []*PodState
 	var matchedSpecs []*PendingSpec
 	var matchedRaws []string
+	var matchedCtrs []string
 	for _, p := range candidates {
 		if call.Namespace != "" && p.Namespace != call.Namespace {
 			continue
@@ -648,19 +700,28 @@ func (c *TxCoordinator) resolveTargetPodLocked(call AllocateCall) (*PodState, *P
 		if call.PodName != "" && p.Name != call.PodName {
 			continue
 		}
-		spec, raw, err := c.parser.ParsePending(p, call.ContainerName)
+		ctrName := call.ContainerName
+		if ctrName == "" {
+			inferred, ierr := c.inferPendingContainerNameLocked(p, call.ResourceName)
+			if ierr != nil {
+				continue
+			}
+			ctrName = inferred
+		}
+		spec, raw, err := c.parser.ParsePending(p, ctrName)
 		if err == nil && spec != nil {
 			matched = append(matched, p)
 			matchedSpecs = append(matchedSpecs, spec)
 			matchedRaws = append(matchedRaws, raw)
+			matchedCtrs = append(matchedCtrs, ctrName)
 		}
 	}
 	if len(matched) == 1 {
-		txKey := model.ComputeTxKey(matched[0].UID, call.ContainerName, sha256Hex(matchedRaws[0]))
-		return matched[0], matchedSpecs[0], txKey, nil, nil
+		txKey := model.ComputeTxKey(matched[0].UID, matchedCtrs[0], sha256Hex(matchedRaws[0]))
+		return matched[0], matchedSpecs[0], txKey, nil, matchedCtrs[0], nil
 	}
 	if len(matched) > 1 {
-		return nil, nil, "", nil, fmt.Errorf("ambiguous pending allocation: %d pods match container %q", len(matched), call.ContainerName)
+		return nil, nil, "", nil, "", fmt.Errorf("ambiguous pending allocation (Unresolved): %d pods match container %q", len(matched), call.ContainerName)
 	}
 
 	// If no pending annotation remains, check if a primary commit already completed for this PodName/ContainerName.
@@ -671,12 +732,47 @@ func (c *TxCoordinator) resolveTargetPodLocked(call AllocateCall) (*PodState, *P
 				tx.AllocationSet.PodName == call.PodName &&
 				tx.AllocationSet.ContainerName == call.ContainerName {
 				if pod, ok := c.store.GetPod(tx.AllocationSet.PodUID); ok && !pod.Deleted {
-					return pod, &PendingSpec{Entries: tx.AllocationSet.Entries}, tx.TxKey, tx, nil
+					return pod, &PendingSpec{Entries: tx.AllocationSet.Entries}, tx.TxKey, tx, tx.AllocationSet.ContainerName, nil
 				}
 			}
 		}
 	}
-	return nil, nil, "", nil, fmt.Errorf("no pending HAMi allocation found for container %q", call.ContainerName)
+	return nil, nil, "", nil, "", fmt.Errorf("no pending HAMi allocation found for container %q", call.ContainerName)
+}
+
+// inferPendingContainerNameLocked resolves the target container name when kubelet omits ContainerName (P0-05).
+func (c *TxCoordinator) inferPendingContainerNameLocked(pod *PodState, resourceName string) (string, error) {
+	if len(pod.ContainerNames) == 0 {
+		return "", fmt.Errorf("unresolved container identity: pod %s/%s has no ContainerNames in PodState", pod.Namespace, pod.Name)
+	}
+	var matching []string
+	for _, cname := range pod.ContainerNames {
+		if c.findCommittedForPodContainerLocked(pod.UID, cname) != nil {
+			continue
+		}
+		if len(pod.ContainerLimits) > 0 {
+			lims := pod.ContainerLimits[cname]
+			if lims[resourceName] == "" && lims[c.parser.PrimaryResourceName()] == "" {
+				continue
+			}
+		}
+		matching = append(matching, cname)
+	}
+	if len(matching) == 1 {
+		return matching[0], nil
+	}
+	if len(matching) == 0 {
+		var committed []string
+		for _, cname := range pod.ContainerNames {
+			if c.findCommittedForPodContainerLocked(pod.UID, cname) != nil {
+				committed = append(committed, cname)
+			}
+		}
+		if len(committed) == 1 {
+			return committed[0], nil
+		}
+	}
+	return "", fmt.Errorf("unresolved container identity on pod %s/%s for resource %q (candidates=%v)", pod.Namespace, pod.Name, resourceName, matching)
 }
 
 func (c *TxCoordinator) findCommittedForPodContainerLocked(podUID, containerName string) *txRecord {

@@ -12,22 +12,80 @@ import (
 	"github.com/hyperbolic-c/kmockgpu/pkg/vendors"
 )
 
-// RegisterHAMiCodec attaches a vendor HAMiCodec (e.g., NVIDIA or Ascend v2.11.1) to an accelerator group
+// RegisterHAMiCodec attaches a vendor HAMiCodec (e.g., NVIDIA, Ascend, MetaX, KunlunXin v2.11.1) to an accelerator group
 // AND, when ClusterStore is configured, wires a unified TxCoordinator (sharing NodeAgent's single ledger.wal!)
-// directly into the DevicePlugin Allocate() path for primary AND secondary resources (P0-04, P0-11)!
+// directly into the DevicePlugin Allocate() path with pre-commit device/health/quota validation AND crash recovery (P0-04, P0-07, P0-11)!
 func (a *NodeAgent) RegisterHAMiCodec(groupName string, codec vendors.HAMiCodec) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	a.hamiCodecs[groupName] = codec
+	var coord *ledger.TxCoordinator
 	if a.cfg.ClusterStore != nil {
 		if parser, ok := codec.(ledger.PendingParser); ok {
-			coord := ledger.NewTxCoordinator(a.cfg.NodeName, a.cfg.RunRoot+"/allocations", a.cfg.ClusterStore, a.wal, nil, parser)
+			coord = ledger.NewTxCoordinator(a.cfg.NodeName, a.cfg.RunRoot+"/allocations", a.cfg.ClusterStore, a.wal, a.walReplay, parser)
+			// P0-07 & P1-13: Validate canonical DeviceUID, exact vendor ownership, health & quota BEFORE consuming Pod annotations!
+			coord.SetPreCommitValidator(func(entries []model.AllocationEntry) ([]model.AllocationEntry, error) {
+				return a.validatePendingHAMiEntries(entries)
+			})
 			a.txCoordsByRes[parser.PrimaryResourceName()] = coord
 			for _, sec := range parser.SecondaryResourceNames() {
 				a.txCoordsByRes[sec] = coord
 			}
 		}
 	}
+	a.mu.Unlock()
+
+	if coord != nil {
+		// P0-07: Run crash recovery on startup/registration so incomplete transactions & locks from a prior crash are cleaned up!
+		_, _, _ = coord.RecoverAfterCrash()
+	}
+}
+
+// validatePendingHAMiEntries canonicalizes VendorUUID -> DeviceUID, verifies exact vendor ownership,
+// and checks FaultEngine health + quota availability BEFORE TxCoordinator touches Pod annotations (P0-07, P1-13).
+func (a *NodeAgent) validatePendingHAMiEntries(entries []model.AllocationEntry) ([]model.AllocationEntry, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	out := make([]model.AllocationEntry, 0, len(entries))
+	pendingMem := make(map[string]uint64, len(entries))
+	pendingBP := make(map[string]int64, len(entries))
+
+	for _, e := range entries {
+		if e.DeviceUID == "" && e.VendorUUID == "" {
+			return nil, fmt.Errorf("empty device identifier in pending HAMi entry")
+		}
+		dev, ok := a.findDeviceLocked(e.DeviceUID)
+		if !ok && e.VendorUUID != "" {
+			dev, ok = a.findDeviceLocked(e.VendorUUID)
+		}
+		if !ok {
+			return nil, fmt.Errorf("device %q/%q not found in node inventory", e.DeviceUID, e.VendorUUID)
+		}
+		// P1-13: Strictly enforce vendor match so a forged annotation can never cross vendor boundaries!
+		if e.Vendor != "" && dev.Identity.Vendor != e.Vendor {
+			return nil, fmt.Errorf("vendor mismatch: entry claims %q but device %q belongs to %q", e.Vendor, dev.Identity.UID, dev.Identity.Vendor)
+		}
+		ds, ok := a.faultEngine.DeviceState(dev.Identity.UID)
+		if !ok || !ds.Healthy || !ds.BusPresent {
+			return nil, fmt.Errorf("device %q is unhealthy or bus-absent: refusing HAMi annotation consumption", dev.Identity.UID)
+		}
+		usedMem := ds.AllocatedMemoryBytes + ds.ReservedMemoryBytes + pendingMem[dev.Identity.UID]
+		if e.MemoryBytes > ds.SchedulableMemoryBytes || usedMem > ds.SchedulableMemoryBytes-e.MemoryBytes {
+			return nil, fmt.Errorf("device %q insufficient schedulable memory for HAMi allocation", dev.Identity.UID)
+		}
+		usedBP := ds.AllocatedComputeBP + ds.ReservedComputeBP + pendingBP[dev.Identity.UID]
+		if e.ComputeBasisPoints > ds.SchedulableComputeBP || usedBP > ds.SchedulableComputeBP-e.ComputeBasisPoints {
+			return nil, fmt.Errorf("device %q insufficient schedulable compute for HAMi allocation", dev.Identity.UID)
+		}
+		pendingMem[dev.Identity.UID] += e.MemoryBytes
+		pendingBP[dev.Identity.UID] += e.ComputeBasisPoints
+
+		e.DeviceUID = dev.Identity.UID
+		e.VendorUUID = dev.Identity.VendorUUID
+		e.Vendor = dev.Identity.Vendor
+		out = append(out, e)
+	}
+	return out, nil
 }
 
 // FaultLogSink exposes the node's isolated 3-state fault log channel (E18).
@@ -191,6 +249,14 @@ func (a *NodeAgent) CommitHAMiAllocationSet(ctx context.Context, set *model.Allo
 	}
 
 	if err := a.uds.StartAllocationSurface(&cp); err != nil {
+		// P0-07: Write durable WALRolledBack record so WAL never retains an uncommitted phantom allocation!
+		_, _ = a.wal.Append(ledger.WALRecord{
+			Type:          ledger.WALRolledBack,
+			TxKey:         cp.TxKey,
+			AllocationSet: &cp,
+			NodeName:      a.cfg.NodeName,
+			PodUID:        cp.PodUID,
+		})
 		for _, item := range batch {
 			_ = a.faultEngine.ReleaseAllocation(item.DeviceUID, item.MemBytes, item.ComputeBP)
 		}
@@ -200,6 +266,9 @@ func (a *NodeAgent) CommitHAMiAllocationSet(ctx context.Context, set *model.Allo
 
 	a.allocSets[cp.UID] = &cp
 	a.allocByContainer[containerAllocKey(cp.PodUID, cp.ContainerName)] = cp.UID
+	if a.allocWatch != nil {
+		a.allocWatch.UpdateFromLedger(&cp)
+	}
 	dir := a.uds.AllocationDir(cp.UID)
 	a.mu.Unlock()
 

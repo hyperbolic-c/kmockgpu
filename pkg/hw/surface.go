@@ -1,15 +1,28 @@
 package hw
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 
 	"github.com/hyperbolic-c/kmockgpu/pkg/model"
 )
+
+var validBDFPattern = regexp.MustCompile(`^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$`)
+
+// ValidatePCIBDF strictly validates canonical PCI Bus:Device.Function syntax and rejects path traversal (P1-15).
+func ValidatePCIBDF(bdf string) error {
+	if !validBDFPattern.MatchString(bdf) {
+		return fmt.Errorf("invalid PCI BDF %q (expected canonical DDDD:BB:DD.F)", bdf)
+	}
+	return nil
+}
 
 // PCIIdentity captures the PCI sysfs tuple for one physical accelerator (§3.2).
 type PCIIdentity struct {
@@ -49,6 +62,8 @@ type OverlayMountPlan struct {
 
 // RenderedHardwareTree summarizes the unified multi-vendor L2 hardware surface staged on a node.
 type RenderedHardwareTree struct {
+	Revision       uint64              `json:"revision"`
+	ManifestDigest string              `json:"manifestDigest"` // Canonical SHA-256 bound into CDI specs (P0-09)
 	RootDir        string              `json:"rootDir"`
 	PCISysfsDir    string              `json:"pciSysfsDir"`
 	ProcModules    string              `json:"procModules"`
@@ -60,10 +75,11 @@ type RenderedHardwareTree struct {
 	VendorMetadata map[string]string   `json:"vendorMetadata,omitempty"`
 }
 
-// UnifiedHardwareRenderer merges PCI sysfs, /proc/modules, /dev/* (including unified /dev/dri minors),
-// and vendor driver feature files across ALL active L2 vendors on a single node without cross-vendor clobbering (§7).
+// UnifiedHardwareRenderer merges PCI sysfs, /proc/modules, /dev/* (with node-wide collision-free numbering),
+// and vendor driver feature files across ALL active L2 vendors on a single node atomically (P1-15).
 type UnifiedHardwareRenderer struct {
-	rootDir string
+	rootDir  string
+	revision uint64
 }
 
 // NewUnifiedHardwareRenderer constructs a node-level hardware surface renderer rooted at rootDir.
@@ -74,25 +90,19 @@ func NewUnifiedHardwareRenderer(rootDir string) (*UnifiedHardwareRenderer, error
 	return &UnifiedHardwareRenderer{rootDir: rootDir}, nil
 }
 
-// Render stages the merged multi-vendor L2 surface for the specified devices.
+// Render validates all devices and BDFs BEFORE writing anything to disk, stages the full tree into
+// a revision staging directory, and atomically publishes it (P1-15).
 // Devices with BusPresent == false (device_bus_absent) are omitted from PCI sysfs & chardevs.
 // Devices with DriverInitFailed == true (E11) KEEP BusPresent == true and remain discoverable in PCI sysfs!
 func (r *UnifiedHardwareRenderer) Render(devices []model.DeviceSpec) (*RenderedHardwareTree, error) {
-	pciDir := filepath.Join(r.rootDir, "sys", "bus", "pci", "devices")
-	procDir := filepath.Join(r.rootDir, "proc")
-	devDir := filepath.Join(r.rootDir, "dev")
-	driDir := filepath.Join(devDir, "dri")
-	for _, d := range []string{pciDir, procDir, devDir, driDir} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			return nil, fmt.Errorf("create hardware surface dir %s: %w", d, err)
-		}
-	}
-
-	// Deterministic sort by (Vendor, PhysicalIndex, UID).
+	// Deterministic sort by (Vendor, GroupName, PhysicalIndex, UID) for node-wide stable minor assignment.
 	sorted := append([]model.DeviceSpec(nil), devices...)
 	sort.Slice(sorted, func(i, j int) bool {
 		if sorted[i].Identity.Vendor != sorted[j].Identity.Vendor {
 			return sorted[i].Identity.Vendor < sorted[j].Identity.Vendor
+		}
+		if sorted[i].Identity.GroupName != sorted[j].Identity.GroupName {
+			return sorted[i].Identity.GroupName < sorted[j].Identity.GroupName
 		}
 		if sorted[i].Identity.PhysicalIndex != sorted[j].Identity.PhysicalIndex {
 			return sorted[i].Identity.PhysicalIndex < sorted[j].Identity.PhysicalIndex
@@ -100,18 +110,19 @@ func (r *UnifiedHardwareRenderer) Render(devices []model.DeviceSpec) (*RenderedH
 		return sorted[i].Identity.UID < sorted[j].Identity.UID
 	})
 
+	// Phase 1: Pure in-memory validation (ZERO disk mutation if ANY device has an invalid/colliding BDF!).
 	seenBDF := make(map[string]model.VendorID)
-	vendorSet := make(map[model.VendorID]bool)
-	vendorDriverVer := make(map[model.VendorID]string)
-	var pciList []PCIIdentity
-	var charList []CharDevDescriptor
-
-	// Unified node-level DRM minor allocator prevents cross-vendor /dev/dri/renderD* & card* collisions!
-	nextDRMRIndex := uint32(128)
+	type plannedDev struct {
+		spec        model.DeviceSpec
+		bdf         string
+		nodeMinor   uint32
+		drmRenderID uint32
+		drmCardID   uint32
+	}
+	var planned []plannedDev
+	nextMinorByVendor := make(map[model.VendorID]uint32)
+	nextDRMRender := uint32(128)
 	nextDRMCard := uint32(0)
-
-	// Clean stale PCI BDF directories that are no longer bus-present (e.g., device_bus_absent).
-	activeBDFs := make(map[string]bool)
 
 	for _, d := range sorted {
 		if !d.BusPresent {
@@ -119,23 +130,71 @@ func (r *UnifiedHardwareRenderer) Render(devices []model.DeviceSpec) (*RenderedH
 		}
 		bdf := d.Identity.EffectiveBDF
 		if bdf == "" {
-			bdf = fmt.Sprintf("0000:%02x:00.0", d.Identity.PhysicalIndex+1)
+			bdf = fmt.Sprintf("0000:%02x:00.0", nextMinorByVendor[d.Identity.Vendor]+1)
+		}
+		if err := ValidatePCIBDF(bdf); err != nil {
+			return nil, fmt.Errorf("device %q (%s): %w", d.Identity.UID, d.Identity.Vendor, err)
 		}
 		if prevVendor, dup := seenBDF[bdf]; dup {
 			return nil, fmt.Errorf("PCI BDF collision %q between vendor %q and %q", bdf, prevVendor, d.Identity.Vendor)
 		}
 		seenBDF[bdf] = d.Identity.Vendor
-		activeBDFs[bdf] = true
+
+		pd := plannedDev{
+			spec:      d,
+			bdf:       bdf,
+			nodeMinor: nextMinorByVendor[d.Identity.Vendor],
+		}
+		nextMinorByVendor[d.Identity.Vendor]++
+		if d.Identity.Vendor == model.VendorMetaX {
+			pd.drmRenderID = nextDRMRender
+			pd.drmCardID = nextDRMCard
+			nextDRMRender++
+			nextDRMCard++
+		}
+		planned = append(planned, pd)
+	}
+
+	// Phase 2: Atomic staging into a clean revision directory, then publish into rootDir!
+	r.revision++
+	if err := os.MkdirAll(r.rootDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create hardware root %s: %w", r.rootDir, err)
+	}
+	stageDir := filepath.Join(r.rootDir, fmt.Sprintf(".staging-rev-%d", r.revision))
+	_ = makeWritableAndRemoveAll(stageDir)
+
+	pciDir := filepath.Join(stageDir, "sys", "bus", "pci", "devices")
+	procDir := filepath.Join(stageDir, "proc")
+	devDir := filepath.Join(stageDir, "dev")
+	driDir := filepath.Join(devDir, "dri")
+	for _, d := range []string{pciDir, procDir, devDir, driDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			_ = makeWritableAndRemoveAll(stageDir)
+			return nil, fmt.Errorf("create hardware surface dir %s: %w", d, err)
+		}
+	}
+
+	vendorSet := make(map[model.VendorID]bool)
+	vendorDriverVer := make(map[model.VendorID]string)
+	var pciList []PCIIdentity
+	var charList []CharDevDescriptor
+
+	finalPCIDir := filepath.Join(r.rootDir, "sys", "bus", "pci", "devices")
+	finalDevDir := filepath.Join(r.rootDir, "dev")
+	finalDRIDir := filepath.Join(finalDevDir, "dri")
+
+	for _, pd := range planned {
+		d := pd.spec
 		vendorSet[d.Identity.Vendor] = true
 		if d.DriverVersion != "" {
 			vendorDriverVer[d.Identity.Vendor] = d.DriverVersion
 		}
 
-		// 1. Render merged PCI sysfs directory.
-		pciID := pciIdentityForDevice(d, bdf)
+		pciID := pciIdentityForDevice(d, pd.bdf)
 		pciList = append(pciList, pciID)
-		bdfDir := filepath.Join(pciDir, bdf)
+		bdfDir := filepath.Join(pciDir, pd.bdf)
 		if err := os.MkdirAll(bdfDir, 0o755); err != nil {
+			_ = makeWritableAndRemoveAll(stageDir)
 			return nil, err
 		}
 		sysFiles := map[string]string{
@@ -148,95 +207,89 @@ func (r *UnifiedHardwareRenderer) Render(devices []model.DeviceSpec) (*RenderedH
 		}
 		for fname, content := range sysFiles {
 			if err := writeReadOnly(filepath.Join(bdfDir, fname), []byte(content)); err != nil {
+				_ = makeWritableAndRemoveAll(stageDir)
 				return nil, err
 			}
 		}
 
-		// 2. Render per-device character devices & unified /dev/dri nodes.
+		// Node-wide unique minor numbering prevents multi-group collisions (P1-15)!
 		switch d.Identity.Vendor {
 		case model.VendorNVIDIA:
-			hp := filepath.Join(devDir, fmt.Sprintf("nvidia%d", d.Identity.PhysicalIndex))
-			if err := touchMarker(hp); err != nil {
+			name := fmt.Sprintf("nvidia%d", pd.nodeMinor)
+			if err := touchMarker(filepath.Join(devDir, name)); err != nil {
+				_ = makeWritableAndRemoveAll(stageDir)
 				return nil, err
 			}
 			charList = append(charList, CharDevDescriptor{
 				Vendor:        model.VendorNVIDIA,
 				DeviceUID:     d.Identity.UID,
-				ContainerPath: fmt.Sprintf("/dev/nvidia%d", d.Identity.PhysicalIndex),
-				HostPath:      hp,
+				ContainerPath: "/dev/" + name,
+				HostPath:      filepath.Join(finalDevDir, name),
 				Major:         195,
-				Minor:         uint32(d.Identity.PhysicalIndex),
+				Minor:         pd.nodeMinor,
 			})
 		case model.VendorAscend:
-			hp := filepath.Join(devDir, fmt.Sprintf("davinci%d", d.Identity.PhysicalIndex))
-			if err := touchMarker(hp); err != nil {
+			name := fmt.Sprintf("davinci%d", pd.nodeMinor)
+			if err := touchMarker(filepath.Join(devDir, name)); err != nil {
+				_ = makeWritableAndRemoveAll(stageDir)
 				return nil, err
 			}
 			charList = append(charList, CharDevDescriptor{
 				Vendor:        model.VendorAscend,
 				DeviceUID:     d.Identity.UID,
-				ContainerPath: fmt.Sprintf("/dev/davinci%d", d.Identity.PhysicalIndex),
-				HostPath:      hp,
+				ContainerPath: "/dev/" + name,
+				HostPath:      filepath.Join(finalDevDir, name),
 				Major:         239,
-				Minor:         uint32(d.Identity.PhysicalIndex),
+				Minor:         pd.nodeMinor,
 			})
 		case model.VendorMetaX:
-			renderPath := filepath.Join(driDir, fmt.Sprintf("renderD%d", nextDRMRIndex))
-			cardPath := filepath.Join(driDir, fmt.Sprintf("card%d", nextDRMCard))
-			if err := touchMarker(renderPath); err != nil {
+			renderName := fmt.Sprintf("renderD%d", pd.drmRenderID)
+			cardName := fmt.Sprintf("card%d", pd.drmCardID)
+			if err := touchMarker(filepath.Join(driDir, renderName)); err != nil {
+				_ = makeWritableAndRemoveAll(stageDir)
 				return nil, err
 			}
-			if err := touchMarker(cardPath); err != nil {
+			if err := touchMarker(filepath.Join(driDir, cardName)); err != nil {
+				_ = makeWritableAndRemoveAll(stageDir)
 				return nil, err
 			}
 			charList = append(charList,
 				CharDevDescriptor{
 					Vendor:        model.VendorMetaX,
 					DeviceUID:     d.Identity.UID,
-					ContainerPath: fmt.Sprintf("/dev/dri/renderD%d", nextDRMRIndex),
-					HostPath:      renderPath,
+					ContainerPath: "/dev/dri/" + renderName,
+					HostPath:      filepath.Join(finalDRIDir, renderName),
 					Major:         226,
-					Minor:         nextDRMRIndex,
+					Minor:         pd.drmRenderID,
 					IsDRM:         true,
 				},
 				CharDevDescriptor{
 					Vendor:        model.VendorMetaX,
 					DeviceUID:     d.Identity.UID,
-					ContainerPath: fmt.Sprintf("/dev/dri/card%d", nextDRMCard),
-					HostPath:      cardPath,
+					ContainerPath: "/dev/dri/" + cardName,
+					HostPath:      filepath.Join(finalDRIDir, cardName),
 					Major:         226,
-					Minor:         nextDRMCard,
+					Minor:         pd.drmCardID,
 					IsDRM:         true,
 				},
 			)
-			nextDRMRIndex++
-			nextDRMCard++
 		case model.VendorKunlunXin:
-			hp := filepath.Join(devDir, fmt.Sprintf("xpu%d", d.Identity.PhysicalIndex))
-			if err := touchMarker(hp); err != nil {
+			name := fmt.Sprintf("xpu%d", pd.nodeMinor)
+			if err := touchMarker(filepath.Join(devDir, name)); err != nil {
+				_ = makeWritableAndRemoveAll(stageDir)
 				return nil, err
 			}
 			charList = append(charList, CharDevDescriptor{
 				Vendor:        model.VendorKunlunXin,
 				DeviceUID:     d.Identity.UID,
-				ContainerPath: fmt.Sprintf("/dev/xpu%d", d.Identity.PhysicalIndex),
-				HostPath:      hp,
+				ContainerPath: "/dev/" + name,
+				HostPath:      filepath.Join(finalDevDir, name),
 				Major:         243,
-				Minor:         uint32(d.Identity.PhysicalIndex),
+				Minor:         pd.nodeMinor,
 			})
 		}
 	}
 
-	// Prune bus-absent BDF directories left over from previous revisions.
-	if existingEntries, err := os.ReadDir(pciDir); err == nil {
-		for _, e := range existingEntries {
-			if e.IsDir() && !activeBDFs[e.Name()] {
-				_ = makeWritableAndRemoveAll(filepath.Join(pciDir, e.Name()))
-			}
-		}
-	}
-
-	// 3. Stage shared vendor control devices, merged /proc/modules, and vendor feature paths (§3.2).
 	var activeVendors []model.VendorID
 	for v := range vendorSet {
 		activeVendors = append(activeVendors, v)
@@ -263,14 +316,14 @@ func (r *UnifiedHardwareRenderer) Render(devices []model.DeviceSpec) (*RenderedH
 				{"nvidia-uvm", 510, 0},
 				{"nvidia-uvm-tools", 510, 1},
 			} {
-				hp := filepath.Join(devDir, ctrl.name)
-				if err := touchMarker(hp); err != nil {
+				if err := touchMarker(filepath.Join(devDir, ctrl.name)); err != nil {
+					_ = makeWritableAndRemoveAll(stageDir)
 					return nil, err
 				}
 				charList = append(charList, CharDevDescriptor{
 					Vendor:        model.VendorNVIDIA,
 					ContainerPath: "/dev/" + ctrl.name,
-					HostPath:      hp,
+					HostPath:      filepath.Join(finalDevDir, ctrl.name),
 					Major:         ctrl.major,
 					Minor:         ctrl.minor,
 					IsControl:     true,
@@ -291,46 +344,46 @@ func (r *UnifiedHardwareRenderer) Render(devices []model.DeviceSpec) (*RenderedH
 				{"devmm_svm", 240, 0},
 				{"hisi_hdc", 241, 0},
 			} {
-				hp := filepath.Join(devDir, ctrl.name)
-				if err := touchMarker(hp); err != nil {
+				if err := touchMarker(filepath.Join(devDir, ctrl.name)); err != nil {
+					_ = makeWritableAndRemoveAll(stageDir)
 					return nil, err
 				}
 				charList = append(charList, CharDevDescriptor{
 					Vendor:        model.VendorAscend,
 					ContainerPath: "/dev/" + ctrl.name,
-					HostPath:      hp,
+					HostPath:      filepath.Join(finalDevDir, ctrl.name),
 					Major:         ctrl.major,
 					Minor:         ctrl.minor,
 					IsControl:     true,
 				})
 			}
-			// Stage /usr/local/Ascend/driver/version.info (§3.2).
-			ascendDir := filepath.Join(r.rootDir, "usr", "local", "Ascend", "driver")
-			if err := os.MkdirAll(ascendDir, 0o755); err != nil {
+			ascendStageDir := filepath.Join(stageDir, "usr", "local", "Ascend", "driver")
+			if err := os.MkdirAll(ascendStageDir, 0o755); err != nil {
+				_ = makeWritableAndRemoveAll(stageDir)
 				return nil, err
 			}
 			ver := vendorDriverVer[model.VendorAscend]
 			if ver == "" {
 				ver = "24.1.rc3"
 			}
-			verInfoPath := filepath.Join(ascendDir, "version.info")
-			if err := writeReadOnly(verInfoPath, []byte(fmt.Sprintf("Version=%s\nascendhal_version=7.35.23\n", ver))); err != nil {
+			if err := writeReadOnly(filepath.Join(ascendStageDir, "version.info"), []byte(fmt.Sprintf("Version=%s\nascendhal_version=7.35.23\n", ver))); err != nil {
+				_ = makeWritableAndRemoveAll(stageDir)
 				return nil, err
 			}
-			vendorMeta["ascend.versionInfo"] = verInfoPath
+			vendorMeta["ascend.versionInfo"] = filepath.Join(r.rootDir, "usr", "local", "Ascend", "driver", "version.info")
 		case model.VendorMetaX:
 			kmodLines = append(kmodLines,
 				"metax 12451840 0 - Live 0x0000000000000000 (OE)",
 				"drm 696320 1 metax, Live 0x0000000000000000",
 			)
-			hp := filepath.Join(devDir, "mxcd")
-			if err := touchMarker(hp); err != nil {
+			if err := touchMarker(filepath.Join(devDir, "mxcd")); err != nil {
+				_ = makeWritableAndRemoveAll(stageDir)
 				return nil, err
 			}
 			charList = append(charList, CharDevDescriptor{
 				Vendor:        model.VendorMetaX,
 				ContainerPath: "/dev/mxcd",
-				HostPath:      hp,
+				HostPath:      filepath.Join(finalDevDir, "mxcd"),
 				Major:         242,
 				Minor:         0,
 				IsControl:     true,
@@ -339,14 +392,14 @@ func (r *UnifiedHardwareRenderer) Render(devices []model.DeviceSpec) (*RenderedH
 			kmodLines = append(kmodLines,
 				"xpu 4194304 0 - Live 0x0000000000000000 (OE)",
 			)
-			hp := filepath.Join(devDir, "xpuctrl")
-			if err := touchMarker(hp); err != nil {
+			if err := touchMarker(filepath.Join(devDir, "xpuctrl")); err != nil {
+				_ = makeWritableAndRemoveAll(stageDir)
 				return nil, err
 			}
 			charList = append(charList, CharDevDescriptor{
 				Vendor:        model.VendorKunlunXin,
 				ContainerPath: "/dev/xpuctrl",
-				HostPath:      hp,
+				HostPath:      filepath.Join(finalDevDir, "xpuctrl"),
 				Major:         243,
 				Minor:         255,
 				IsControl:     true,
@@ -354,26 +407,43 @@ func (r *UnifiedHardwareRenderer) Render(devices []model.DeviceSpec) (*RenderedH
 		}
 	}
 
-	procModulesPath := filepath.Join(procDir, "modules")
 	kmodContent := strings.Join(kmodLines, "\n")
 	if kmodContent != "" {
 		kmodContent += "\n"
 	}
-	if err := writeReadOnly(procModulesPath, []byte(kmodContent)); err != nil {
+	if err := writeReadOnly(filepath.Join(procDir, "modules"), []byte(kmodContent)); err != nil {
+		_ = makeWritableAndRemoveAll(stageDir)
 		return nil, err
 	}
 
+	// Atomically swap staged subtrees into rootDir (cleans stale PCI/dev/usr artifacts completely!).
+	for _, sub := range []string{"sys", "proc", "dev", "usr"} {
+		dst := filepath.Join(r.rootDir, sub)
+		src := filepath.Join(stageDir, sub)
+		_ = makeWritableAndRemoveAll(dst)
+		if _, err := os.Stat(src); err == nil {
+			if err := os.Rename(src, dst); err != nil {
+				_ = makeWritableAndRemoveAll(stageDir)
+				return nil, fmt.Errorf("publish hardware subtree %s: %w", sub, err)
+			}
+		}
+	}
+	_ = makeWritableAndRemoveAll(stageDir)
+
 	tree := &RenderedHardwareTree{
+		Revision:       r.revision,
 		RootDir:        r.rootDir,
-		PCISysfsDir:    pciDir,
-		ProcModules:    procModulesPath,
-		DevRoot:        devDir,
+		PCISysfsDir:    finalPCIDir,
+		ProcModules:    filepath.Join(r.rootDir, "proc", "modules"),
+		DevRoot:        finalDevDir,
 		ManifestPath:   filepath.Join(r.rootDir, "hardware-manifest.json"),
 		ActiveVendors:  activeVendors,
 		PCIDevices:     pciList,
 		CharDevices:    charList,
 		VendorMetadata: vendorMeta,
 	}
+	tree.ManifestDigest = computeHardwareDigest(tree)
+
 	raw, err := json.MarshalIndent(tree, "", "  ")
 	if err != nil {
 		return nil, err
@@ -382,6 +452,39 @@ func (r *UnifiedHardwareRenderer) Render(devices []model.DeviceSpec) (*RenderedH
 		return nil, err
 	}
 	return tree, nil
+}
+
+// LoadManifest reads a persisted hardware-manifest.json (used by independent kmockgpu-nri sidecar).
+func LoadManifest(path string) (*RenderedHardwareTree, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var tree RenderedHardwareTree
+	if err := json.Unmarshal(raw, &tree); err != nil {
+		return nil, err
+	}
+	if tree.ManifestDigest == "" || tree.ManifestDigest != computeHardwareDigest(&tree) {
+		return nil, fmt.Errorf("hardware manifest digest mismatch on %s", path)
+	}
+	return &tree, nil
+}
+
+func computeHardwareDigest(tree *RenderedHardwareTree) string {
+	payload := struct {
+		Revision      uint64
+		ActiveVendors []model.VendorID
+		PCIDevices    []PCIIdentity
+		CharDevices   []CharDevDescriptor
+	}{
+		Revision:      tree.Revision,
+		ActiveVendors: tree.ActiveVendors,
+		PCIDevices:    tree.PCIDevices,
+		CharDevices:   tree.CharDevices,
+	}
+	raw, _ := json.Marshal(payload)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
 }
 
 // BuildOverlayMountPlan computes the Go-safe (overlayfs + procfs-hook) vs C-supplement (libmockfs.so)
@@ -431,7 +534,7 @@ func pciIdentityForDevice(d model.DeviceSpec, bdf string) PCIIdentity {
 			NUMANode: d.Identity.NUMANode, DeviceUID: d.Identity.UID, Vendor: d.Identity.Vendor,
 		}
 	case model.VendorAscend:
-		devID := "0xd802" // 910B default [C]
+		devID := "0xd802"
 		switch {
 		case strings.Contains(m, "910A"):
 			devID = "0xd801"
@@ -444,14 +547,14 @@ func pciIdentityForDevice(d model.DeviceSpec, bdf string) PCIIdentity {
 			NUMANode: d.Identity.NUMANode, DeviceUID: d.Identity.UID, Vendor: d.Identity.Vendor,
 		}
 	case model.VendorMetaX:
-		devID := "0x4001" // C500 [C]
+		devID := "0x4001"
 		return PCIIdentity{
 			BDF: bdf, VendorHex: "0x9999", DeviceHex: devID, ClassHex: "0x038000",
 			SubsystemVendor: "0x9999", SubsystemDevice: "0x0001",
 			NUMANode: d.Identity.NUMANode, DeviceUID: d.Identity.UID, Vendor: d.Identity.Vendor,
 		}
 	case model.VendorKunlunXin:
-		devID := "0x3684" // PF [C]
+		devID := "0x3684"
 		return PCIIdentity{
 			BDF: bdf, VendorHex: "0x1d22", DeviceHex: devID, ClassHex: "0x120000",
 			SubsystemVendor: "0x1d22", SubsystemDevice: "0x0001",
@@ -466,9 +569,6 @@ func pciIdentityForDevice(d model.DeviceSpec, bdf string) PCIIdentity {
 }
 
 func touchMarker(path string) error {
-	if _, err := os.Stat(path); err == nil {
-		return nil
-	}
 	return os.WriteFile(path, nil, 0o660)
 }
 

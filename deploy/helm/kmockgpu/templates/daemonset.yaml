@@ -1,3 +1,15 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-management-whitelist
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: kmockgpu
+    app.kubernetes.io/instance: {{ .Release.Name }}
+data:
+  whitelist.yaml: |
+{{ toYaml .Values.managementWhitelist | indent 4 }}
+---
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -5,17 +17,36 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     app.kubernetes.io/name: kmockgpu
+    app.kubernetes.io/instance: {{ .Release.Name }}
 spec:
   selector:
     matchLabels:
       app.kubernetes.io/name: kmockgpu-agent
+      app.kubernetes.io/instance: {{ .Release.Name }}
   template:
     metadata:
       labels:
         app.kubernetes.io/name: kmockgpu-agent
+        app.kubernetes.io/instance: {{ .Release.Name }}
     spec:
       serviceAccountName: kmockgpu-agent
       terminationGracePeriodSeconds: 30
+      initContainers:
+        - name: stage-shims
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              mkdir -p {{ .Values.paths.shimRoot }}/ascend {{ .Values.paths.shimRoot }}/libmockfs
+              cp -f /opt/kmockgpu/shims/ascend/libdcmi.so {{ .Values.paths.shimRoot }}/ascend/libdcmi.so.tmp
+              mv -f {{ .Values.paths.shimRoot }}/ascend/libdcmi.so.tmp {{ .Values.paths.shimRoot }}/ascend/libdcmi.so
+              cp -f /opt/kmockgpu/shims/libmockfs/libmockfs.so {{ .Values.paths.shimRoot }}/libmockfs/libmockfs.so.tmp
+              mv -f {{ .Values.paths.shimRoot }}/libmockfs/libmockfs.so.tmp {{ .Values.paths.shimRoot }}/libmockfs/libmockfs.so
+              chmod 0644 {{ .Values.paths.shimRoot }}/ascend/libdcmi.so {{ .Values.paths.shimRoot }}/libmockfs/libmockfs.so
+          volumeMounts:
+            - name: shim-root
+              mountPath: {{ .Values.paths.shimRoot }}
       containers:
         - name: agent
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
@@ -27,8 +58,11 @@ spec:
             - "--profile=/etc/kmockgpu/{{ .Values.profile.fileName }}"
             - "--run-root={{ .Values.paths.runRoot }}"
             - "--state-root={{ .Values.paths.stateRoot }}"
+            - "--hw-root={{ .Values.paths.hwRoot }}"
+            - "--shim-root={{ .Values.paths.shimRoot }}"
             - "--dp-dir={{ .Values.paths.devicePluginDir }}"
             - "--kubelet-sock={{ .Values.paths.kubeletSock }}"
+            - "--podresources-sock={{ .Values.paths.podResourcesDir }}/kubelet.sock"
             - "--cdi-dir={{ .Values.paths.cdiDir }}"
             - "--mokka-driver-root={{ .Values.paths.mokkaDriverRoot }}"
             - "--nri-sock={{ .Values.nri.socketPath }}"
@@ -49,8 +83,16 @@ spec:
               mountPath: {{ .Values.paths.runRoot }}
             - name: state-root
               mountPath: {{ .Values.paths.stateRoot }}
+            - name: hw-root
+              mountPath: {{ .Values.paths.hwRoot }}
+            - name: shim-root
+              mountPath: {{ .Values.paths.shimRoot }}
+              readOnly: true
             - name: device-plugins
               mountPath: {{ .Values.paths.devicePluginDir }}
+            - name: pod-resources
+              mountPath: {{ .Values.paths.podResourcesDir }}
+              readOnly: true
             - name: cdi-dir
               mountPath: {{ .Values.paths.cdiDir }}
             - name: mokka-driver-root
@@ -68,21 +110,50 @@ spec:
           args:
             - "--nri-sock={{ .Values.nri.socketPath }}"
             - "--run-root={{ .Values.paths.runRoot }}"
+            - "--state-root={{ .Values.paths.stateRoot }}"
+            - "--hw-root={{ .Values.paths.hwRoot }}"
+            - "--shim-root={{ .Values.paths.shimRoot }}"
+            - "--cdi-dir={{ .Values.paths.cdiDir }}"
             - "--driver-root={{ .Values.paths.mokkaDriverRoot }}"
             - "--sharing-route={{ .Values.nri.sharingRoute }}"
+            - "--whitelist-file=/etc/kmockgpu-whitelist/whitelist.yaml"
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
           volumeMounts:
             - name: nri-sock
               mountPath: /var/run/nri
             - name: run-root
               mountPath: {{ .Values.paths.runRoot }}
+              readOnly: true
+            - name: state-root
+              mountPath: {{ .Values.paths.stateRoot }}
+              readOnly: true
+            - name: hw-root
+              mountPath: {{ .Values.paths.hwRoot }}
+              readOnly: true
+            - name: shim-root
+              mountPath: {{ .Values.paths.shimRoot }}
+              readOnly: true
+            - name: cdi-dir
+              mountPath: {{ .Values.paths.cdiDir }}
+              readOnly: true
             - name: mokka-driver-root
               mountPath: {{ .Values.paths.mokkaDriverRoot }}
+              readOnly: true
+            - name: whitelist
+              mountPath: /etc/kmockgpu-whitelist
               readOnly: true
         {{- end }}
       volumes:
         - name: profile
           configMap:
             name: {{ .Values.profile.configMapName }}
+        - name: whitelist
+          configMap:
+            name: {{ .Release.Name }}-management-whitelist
         - name: run-root
           hostPath:
             path: {{ .Values.paths.runRoot }}
@@ -91,10 +162,22 @@ spec:
           hostPath:
             path: {{ .Values.paths.stateRoot }}
             type: DirectoryOrCreate
+        - name: hw-root
+          hostPath:
+            path: {{ .Values.paths.hwRoot }}
+            type: DirectoryOrCreate
+        - name: shim-root
+          hostPath:
+            path: {{ .Values.paths.shimRoot }}
+            type: DirectoryOrCreate
         - name: device-plugins
           hostPath:
             path: {{ .Values.paths.devicePluginDir }}
             type: Directory
+        - name: pod-resources
+          hostPath:
+            path: {{ .Values.paths.podResourcesDir }}
+            type: DirectoryOrCreate
         - name: cdi-dir
           hostPath:
             path: {{ .Values.paths.cdiDir }}

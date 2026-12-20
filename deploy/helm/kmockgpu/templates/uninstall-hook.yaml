@@ -1,26 +1,26 @@
 {{- if and .Values.uninstallHook.enabled .Values.rbac.create }}
-# Helm pre-delete hook (E17): deletes kmockgpu-agent DaemonSet and waits for all agent Pods
-# to complete SIGTERM graceful Revoke -> Discard BEFORE Helm tears down RBAC & VAP.
+# Helm pre-delete hook (E17, P2-02, P2-03): deletes kmockgpu-agent DaemonSet (with UID precondition)
+# and waits for all agent Pods of this release to exit 0 BEFORE Helm tears down RBAC & VAP.
 # Strictly namespaced to {{ .Release.Namespace }} (ZERO cluster-wide permissions).
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: kmockgpu-uninstaller
+  name: {{ .Release.Name }}-uninstaller
   namespace: {{ .Release.Namespace }}
   annotations:
     "helm.sh/hook": pre-delete
     "helm.sh/hook-weight": "-5"
-    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded,hook-failed
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: kmockgpu-uninstaller
+  name: {{ .Release.Name }}-uninstaller
   namespace: {{ .Release.Namespace }}
   annotations:
     "helm.sh/hook": pre-delete
     "helm.sh/hook-weight": "-5"
-    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded,hook-failed
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
 rules:
   - apiGroups: ["apps"]
     resources:
@@ -31,55 +31,65 @@ rules:
   - apiGroups: [""]
     resources:
       - pods
-    verbs: ["get", "list"]
+    verbs: ["list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: kmockgpu-uninstaller
+  name: {{ .Release.Name }}-uninstaller
   namespace: {{ .Release.Namespace }}
   annotations:
     "helm.sh/hook": pre-delete
     "helm.sh/hook-weight": "-5"
-    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded,hook-failed
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: kmockgpu-uninstaller
+  name: {{ .Release.Name }}-uninstaller
 subjects:
   - kind: ServiceAccount
-    name: kmockgpu-uninstaller
+    name: {{ .Release.Name }}-uninstaller
     namespace: {{ .Release.Namespace }}
 ---
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: kmockgpu-pre-delete-drain
+  name: {{ .Release.Name }}-pre-delete-drain
   namespace: {{ .Release.Namespace }}
   annotations:
     "helm.sh/hook": pre-delete
     "helm.sh/hook-weight": "0"
-    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded,hook-failed
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
 spec:
   backoffLimit: 1
-  activeDeadlineSeconds: 60
+  activeDeadlineSeconds: 120
   template:
     metadata:
       labels:
         app.kubernetes.io/name: kmockgpu-uninstaller
+        app.kubernetes.io/instance: {{ .Release.Name }}
     spec:
-      serviceAccountName: kmockgpu-uninstaller
+      serviceAccountName: {{ .Release.Name }}-uninstaller
       restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
       tolerations:
         - operator: Exists
       containers:
         - name: drain
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           command: ["/usr/local/bin/kmockgpu-agent"]
           args:
             - "--pre-delete-drain"
             - "--namespace={{ .Release.Namespace }}"
             - "--daemonset=kmockgpu-agent"
+            - "--pod-selector=app.kubernetes.io/name=kmockgpu-agent,app.kubernetes.io/instance={{ .Release.Name }}"
             - "--uninstall-timeout=45s"
 {{- end }}

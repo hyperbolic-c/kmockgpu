@@ -87,14 +87,97 @@ func (p *Plugin) BuildInventory(node model.NodeMeta, group v1alpha1.AcceleratorG
 func (p *Plugin) BuildResources(view model.ImmutableView) ([]model.ResourceSpec, error) {
 	var specs []model.ResourceSpec
 	for name, group := range p.groups {
-		if _, ok := view.Groups[name]; !ok {
+		inv, ok := view.Groups[name]
+		if !ok {
 			continue
 		}
-		resName, owned := vendors.KmockOwnedWholeCardResource(group, DefaultWholeCardResource)
-		if !owned {
+		ownedRes := make(map[string]bool)
+		for _, r := range group.OwnershipPlan.Resources {
+			if r.Publisher == ownership.PublisherKmockGPU {
+				ownedRes[r.ResourceName] = true
+			}
+		}
+
+		// Whole-card mode (kunlunxin.com/xpu or baidu.com/xpu)
+		if ownedRes[DefaultWholeCardResource] || len(group.OwnershipPlan.Resources) == 0 {
+			specs = append(specs, vendors.BuildWholeCardResourceSpec(view, group, DefaultWholeCardResource))
 			continue
 		}
-		specs = append(specs, vendors.BuildWholeCardResourceSpec(view, group, resName))
+		if ownedRes[LegacyWholeCardResource] {
+			specs = append(specs, vendors.BuildWholeCardResourceSpec(view, group, LegacyWholeCardResource))
+			continue
+		}
+
+		// P0-04: Full KunlunXin vXPU resource registration (primary vxpu + secondary vxpu-memory)!
+		if ownedRes[VXPUResource] {
+			const defaultPartitions = 4
+			var vxpuDevs []model.ResourceDevice
+			for _, d := range inv.Devices {
+				if !d.BusPresent {
+					continue
+				}
+				var numa []int64
+				if group.Resources.Registration.IncludeTopology {
+					numa = []int64{int64(d.Identity.NUMANode)}
+				}
+				for s := range defaultPartitions {
+					vxpuDevs = append(vxpuDevs, model.ResourceDevice{
+						KubeletDevID:   fmt.Sprintf("vx-%d-%d", d.Identity.PhysicalIndex, s),
+						OwnerDeviceUID: d.Identity.UID,
+						Healthy:        d.Healthy,
+						NUMANodes:      numa,
+					})
+				}
+			}
+			specs = append(specs, model.ResourceSpec{
+				Vendor:               model.VendorKunlunXin,
+				GroupName:            group.Name,
+				ResourceName:         VXPUResource,
+				Devices:              vxpuDevs,
+				MaxListAndWatchBytes: group.Resources.Registration.MaxListAndWatchBytes,
+				IncludeTopology:      group.Resources.Registration.IncludeTopology,
+			})
+		}
+
+		if ownedRes[ResourceVXPUMemory] {
+			// Partition granularity step (default 1024 MiB = 1 GiB) keeps proto.Size() compact & aligned.
+			stepMiB := uint64(1024)
+			if group.Resources.Registration.MemoryFactor > 1 {
+				stepMiB = uint64(group.Resources.Registration.MemoryFactor)
+			}
+			var vmemDevs []model.ResourceDevice
+			seq := 0
+			for _, d := range inv.Devices {
+				if !d.BusPresent {
+					continue
+				}
+				var numa []int64
+				if group.Resources.Registration.IncludeTopology {
+					numa = []int64{int64(d.Identity.NUMANode)}
+				}
+				units := int((d.AllocatableMemBytes / model.MiB) / stepMiB)
+				if units < 1 {
+					units = 1
+				}
+				for range units {
+					vmemDevs = append(vmemDevs, model.ResourceDevice{
+						KubeletDevID:   fmt.Sprintf("xm-%x", seq),
+						OwnerDeviceUID: d.Identity.UID,
+						Healthy:        d.Healthy,
+						NUMANodes:      numa,
+					})
+					seq++
+				}
+			}
+			specs = append(specs, model.ResourceSpec{
+				Vendor:               model.VendorKunlunXin,
+				GroupName:            group.Name,
+				ResourceName:         ResourceVXPUMemory,
+				Devices:              vmemDevs,
+				MaxListAndWatchBytes: group.Resources.Registration.MaxListAndWatchBytes,
+				IncludeTopology:      group.Resources.Registration.IncludeTopology,
+			})
+		}
 	}
 	return specs, nil
 }

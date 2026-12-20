@@ -16,9 +16,10 @@ import (
 const (
 	HAMiVersion = "v2.11.1"
 
-	// MetaX whole-card & sGPU topology and app-class annotations (§3.3).
+	// MetaX whole-card & sGPU topology and app-class annotations (§3.3, P1-10).
 	AnnoWholeTopologyLosses = "metax-tech.com/gpu.topology.losses"
 	AnnoWholeTopologyScores = "metax-tech.com/gpu.topology.scores"
+	AnnoSGPUQoSPolicy       = "metax-tech.com/sgpu-qos-policy" // Official upstream wire key (P1-10)
 	AnnoSGPUAppClass        = "metax-tech.com/sgpu-app-class"
 	AnnoSGPUTopology        = "metax-tech.com/sgpu-topology"
 	AnnoSGPUNativeAllocated = "metax-tech.com/sgpu-allocated"
@@ -149,8 +150,8 @@ func (c *WholeGPUHAMiCodec) EncodeAllocationFailure(txKey string, cause error) (
 	}, nil
 }
 
-func (c *WholeGPUHAMiCodec) ParsePending(pod *ledger.PodState, _ string) (*ledger.PendingSpec, string, error) {
-	return parseMetaXPending(pod, DefaultWholeCardResource, AnnoWholeGPUToAllocate, AnnoWholeGPUAllocated, false)
+func (c *WholeGPUHAMiCodec) ParsePending(pod *ledger.PodState, containerName string) (*ledger.PendingSpec, string, error) {
+	return parseMetaXPending(pod, containerName, DefaultWholeCardResource, AnnoWholeGPUToAllocate, AnnoWholeGPUAllocated, false, "")
 }
 
 func (c *WholeGPUHAMiCodec) EncodeAllocated(spec *ledger.PendingSpec) string {
@@ -261,25 +262,9 @@ func (c *SGPUHAMiCodec) ConvertPodRequest(pod vendors.PodView, containerName str
 		return vendors.NormalizedHAMiRequest{}, fmt.Errorf("invalid %s=%q (allowed: online|offline)", AnnoSGPUAppClass, appClass)
 	}
 
-	qos := strings.TrimSpace(pod.Annotations[AnnoSGPUQoS])
-	if qos == "" {
-		if appClass == AppClassOnline {
-			qos = QoSFixedShare
-		} else {
-			qos = QoSBestEffort
-		}
-	}
-	switch qos {
-	case QoSBestEffort, QoSFixedShare, QoSBurstShare:
-	default:
-		return vendors.NormalizedHAMiRequest{}, fmt.Errorf("invalid MetaX sGPU QoS %q (allowed: %s|%s|%s)",
-			qos, QoSBestEffort, QoSFixedShare, QoSBurstShare)
-	}
-
-	// Enforce online/offline special QoS policy (§3.3): offline workloads cannot reserve FixedShare/BurstShare.
-	if appClass == AppClassOffline && qos != QoSBestEffort {
-		return vendors.NormalizedHAMiRequest{}, fmt.Errorf("metax sGPU app-class=%q forbids QoS=%q (only %s allowed for offline)",
-			appClass, qos, QoSBestEffort)
+	qos, err := ResolveMetaXSGPUQoS(pod.Annotations, appClass)
+	if err != nil {
+		return vendors.NormalizedHAMiRequest{}, err
 	}
 
 	memMiB, err := ParseMetaXVMemoryQuantityMiB(ctr.Limits[ResourceSGPUVMemory], c.cfg.CardMemoryMiB)
@@ -326,6 +311,7 @@ func ParseMetaXVMemoryQuantityMiB(raw string, defaultCardMiB int64) (int64, erro
 		return defaultCardMiB, nil
 	}
 	const maxSafeGiB = int64(1 << 20)
+	const maxSafeMiB = maxSafeGiB * 1024
 	switch {
 	case strings.HasSuffix(s, "Ki"):
 		v, err := strconv.ParseInt(strings.TrimSuffix(s, "Ki"), 10, 64)
@@ -333,13 +319,13 @@ func ParseMetaXVMemoryQuantityMiB(raw string, defaultCardMiB int64) (int64, erro
 			return 0, fmt.Errorf("invalid KiB vmemory %q", raw)
 		}
 		mib := v / 1024 // Deterministic integer truncation
-		if mib <= 0 {
-			return 0, fmt.Errorf("vmemory %q truncates to 0 MiB (minimum 1 MiB required)", raw)
+		if mib <= 0 || mib > maxSafeMiB {
+			return 0, fmt.Errorf("vmemory %q truncates to out-of-range %d MiB (minimum 1 MiB required)", raw, mib)
 		}
 		return mib, nil
 	case strings.HasSuffix(s, "Mi"):
 		v, err := strconv.ParseInt(strings.TrimSuffix(s, "Mi"), 10, 64)
-		if err != nil || v <= 0 {
+		if err != nil || v <= 0 || v > maxSafeMiB {
 			return 0, fmt.Errorf("invalid MiB vmemory %q", raw)
 		}
 		return v, nil
@@ -351,7 +337,7 @@ func ParseMetaXVMemoryQuantityMiB(raw string, defaultCardMiB int64) (int64, erro
 		return v * 1024, nil
 	case strings.HasSuffix(s, "M"):
 		v, err := strconv.ParseInt(strings.TrimSuffix(s, "M"), 10, 64)
-		if err != nil || v <= 0 {
+		if err != nil || v <= 0 || v > maxSafeMiB {
 			return 0, fmt.Errorf("invalid decimal MB vmemory %q", raw)
 		}
 		mib := (v * 1_000_000) / int64(model.MiB)
@@ -373,6 +359,38 @@ func ParseMetaXVMemoryQuantityMiB(raw string, defaultCardMiB int64) (int64, erro
 		}
 		return v * 1024, nil
 	}
+}
+
+// ResolveMetaXSGPUQoS normalizes BOTH upstream `metax-tech.com/sgpu-qos-policy` (fixed-share/best-effort/burst-share)
+// and legacy `metax-tech.com/sgpu-qos` (FixedShare/BestEffort/BurstShare) and enforces online/offline rules (P1-10).
+func ResolveMetaXSGPUQoS(annos map[string]string, appClass string) (string, error) {
+	raw := strings.TrimSpace(annos[AnnoSGPUQoSPolicy])
+	if raw == "" {
+		raw = strings.TrimSpace(annos[AnnoSGPUQoS])
+	}
+	var qos string
+	if raw == "" {
+		if appClass == AppClassOnline {
+			qos = QoSFixedShare
+		} else {
+			qos = QoSBestEffort
+		}
+	} else {
+		switch strings.ToLower(raw) {
+		case "besteffort", "best-effort":
+			qos = QoSBestEffort
+		case "fixedshare", "fixed-share":
+			qos = QoSFixedShare
+		case "burstshare", "burst-share":
+			qos = QoSBurstShare
+		default:
+			return "", fmt.Errorf("invalid MetaX sGPU QoS %q (allowed: %s|%s|%s)", raw, QoSBestEffort, QoSFixedShare, QoSBurstShare)
+		}
+	}
+	if appClass == AppClassOffline && qos != QoSBestEffort {
+		return "", fmt.Errorf("metax sGPU app-class=%q forbids QoS=%q (only %s allowed for offline)", appClass, qos, QoSBestEffort)
+	}
+	return qos, nil
 }
 
 // MetaXNativeAllocatedDevice mirrors the vendor-native JSON written on MetaX sGPU allocation (§3.3).
@@ -422,8 +440,17 @@ func (c *SGPUHAMiCodec) EncodeAllocationFailure(txKey string, cause error) (vend
 	}, nil
 }
 
-func (c *SGPUHAMiCodec) ParsePending(pod *ledger.PodState, _ string) (*ledger.PendingSpec, string, error) {
-	return parseMetaXPending(pod, DefaultSGPUResource, AnnoSGPUToAllocate, AnnoSGPUAllocated, true)
+func (c *SGPUHAMiCodec) ParsePending(pod *ledger.PodState, containerName string) (*ledger.PendingSpec, string, error) {
+	// P1-10: Enforce online/offline & QoS rules directly in the transaction path!
+	appClass := strings.ToLower(strings.TrimSpace(pod.Annotations[AnnoSGPUAppClass]))
+	if appClass != "" && appClass != AppClassOnline && appClass != AppClassOffline {
+		return nil, "", fmt.Errorf("invalid %s=%q", AnnoSGPUAppClass, appClass)
+	}
+	qos, err := ResolveMetaXSGPUQoS(pod.Annotations, appClass)
+	if err != nil {
+		return nil, "", err
+	}
+	return parseMetaXPending(pod, containerName, DefaultSGPUResource, AnnoSGPUToAllocate, AnnoSGPUAllocated, true, qos)
 }
 
 func (c *SGPUHAMiCodec) EncodeAllocated(spec *ledger.PendingSpec) string {
@@ -455,7 +482,7 @@ func consumeMetaXSegments(pod vendors.PodView, containerName, resName, toAllocKe
 	}
 	consumed := segments[0]
 	remaining := segments[1:]
-	entries, err := parseMetaXHAMiSegment(resName, consumed)
+	entries, err := parseMetaXHAMiSegment(resName, consumed, isSGPU)
 	if err != nil {
 		return vendors.PendingAllocation{}, vendors.MetadataPatch{}, err
 	}
@@ -484,7 +511,44 @@ func consumeMetaXSegments(pod vendors.PodView, containerName, resName, toAllocKe
 	}, patch, nil
 }
 
-func parseMetaXPending(pod *ledger.PodState, resName, toAllocKey, allocKey string, isSGPU bool) (*ledger.PendingSpec, string, error) {
+func mergeMetaXNativeJSON(existingRaw string, entries []model.AllocationEntry, qos string) string {
+	var existing []MetaXNativeAllocatedDevice
+	if strings.TrimSpace(existingRaw) != "" {
+		_ = json.Unmarshal([]byte(existingRaw), &existing)
+	}
+	if qos == "" {
+		qos = QoSBestEffort
+	}
+	for _, e := range entries {
+		existing = append(existing, MetaXNativeAllocatedDevice{
+			UUID:   e.VendorUUID,
+			VCore:  e.ComputeBasisPoints / 100,
+			VMemMB: int64(e.MemoryBytes / model.MiB),
+			QoS:    qos,
+		})
+	}
+	raw, _ := json.Marshal(existing)
+	return string(raw)
+}
+
+func selectPositionalSegment(segments []string, containerNames []string, containerName string) (consumed string, remaining []string) {
+	idx := 0
+	if containerName != "" && len(containerNames) == len(segments) {
+		for i, cname := range containerNames {
+			if cname == containerName {
+				idx = i
+				break
+			}
+		}
+	}
+	consumed = segments[idx]
+	remaining = make([]string, 0, len(segments)-1)
+	remaining = append(remaining, segments[:idx]...)
+	remaining = append(remaining, segments[idx+1:]...)
+	return consumed, remaining
+}
+
+func parseMetaXPending(pod *ledger.PodState, containerName, resName, toAllocKey, allocKey string, isSGPU bool, resolvedQoS string) (*ledger.PendingSpec, string, error) {
 	if targetNode := strings.TrimSpace(pod.Annotations["hami.io/vgpu-node"]); targetNode != "" && pod.NodeName != "" && targetNode != pod.NodeName {
 		return nil, "", fmt.Errorf("pod %s hami.io/vgpu-node=%q does not match node %q", pod.UID, targetNode, pod.NodeName)
 	}
@@ -496,18 +560,20 @@ func parseMetaXPending(pod *ledger.PodState, resName, toAllocKey, allocKey strin
 	if len(segments) == 0 {
 		return nil, "", fmt.Errorf("empty pending segments in %q", toAllocKey)
 	}
-	consumed := segments[0]
+	// P1-08: Use positional container segment lookup when Pod ContainerNames match pending segments!
+	consumed, remList := selectPositionalSegment(segments, pod.ContainerNames, containerName)
 	remaining := ""
-	if len(segments) > 1 {
-		remaining = strings.Join(segments[1:], ";") + ";"
+	if len(remList) > 0 {
+		remaining = strings.Join(remList, ";") + ";"
 	}
-	entries, err := parseMetaXHAMiSegment(resName, consumed)
+	entries, err := parseMetaXHAMiSegment(resName, consumed, isSGPU)
 	if err != nil {
 		return nil, "", err
 	}
 	extra := map[string]string{}
 	if isSGPU {
-		extra[AnnoSGPUNativeAllocated] = encodeMetaXNativeJSON(entries, pod.Annotations[AnnoSGPUQoS])
+		// P1-08: Merge into existing native JSON array instead of clobbering earlier containers!
+		extra[AnnoSGPUNativeAllocated] = mergeMetaXNativeJSON(pod.Annotations[AnnoSGPUNativeAllocated], entries, resolvedQoS)
 		extra[AnnoSGPUTimestamp] = strconv.FormatInt(time.Now().UTC().Unix(), 10)
 	}
 	return &ledger.PendingSpec{
@@ -531,7 +597,7 @@ func splitNonEmptyMetaXSegments(raw string) []string {
 	return out
 }
 
-func parseMetaXHAMiSegment(resName, seg string) ([]model.AllocationEntry, error) {
+func parseMetaXHAMiSegment(resName, seg string, isSGPU bool) ([]model.AllocationEntry, error) {
 	const maxSafeMiB = uint64(1 << 40)
 	var entries []model.AllocationEntry
 	for _, item := range strings.Split(seg, ":") {
@@ -540,26 +606,37 @@ func parseMetaXHAMiSegment(resName, seg string) ([]model.AllocationEntry, error)
 			continue
 		}
 		fields := strings.Split(item, ",")
-		if len(fields) < 4 {
-			return nil, fmt.Errorf("malformed MetaX HAMi entry %q", item)
+		if len(fields) != 4 {
+			return nil, fmt.Errorf("malformed MetaX HAMi entry %q (expected exactly 4 fields)", item)
 		}
+		devID := strings.TrimSpace(fields[0])
+		if devID == "" {
+			return nil, fmt.Errorf("empty device ID in MetaX HAMi entry %q", item)
+		}
+		// P1-13: Exact vendor tag validation (no loose strings.Contains!).
 		vendorTag := strings.ToUpper(strings.TrimSpace(fields[1]))
-		if !strings.Contains(vendorTag, "METAX") && !strings.Contains(vendorTag, "SGPU") {
-			return nil, fmt.Errorf("vendor mismatch in MetaX HAMi entry %q (got %q)", item, fields[1])
+		if isSGPU {
+			if vendorTag != "METAX-SGPU" && vendorTag != "METAX-GPU" && vendorTag != "METAX" {
+				return nil, fmt.Errorf("vendor mismatch in MetaX sGPU HAMi entry %q (got %q)", item, fields[1])
+			}
+		} else {
+			if vendorTag != "METAX-GPU" && vendorTag != "METAX" {
+				return nil, fmt.Errorf("vendor mismatch in MetaX whole-card HAMi entry %q (got %q)", item, fields[1])
+			}
 		}
 		memMiB, err := strconv.ParseUint(strings.TrimSpace(fields[2]), 10, 64)
 		if err != nil || memMiB == 0 || memMiB > maxSafeMiB {
 			return nil, fmt.Errorf("invalid MetaX HAMi memory %q", fields[2])
 		}
 		corePct, err := strconv.ParseInt(strings.TrimSpace(fields[3]), 10, 64)
-		if err != nil || corePct < 0 || corePct > 100 {
-			return nil, fmt.Errorf("invalid MetaX HAMi core %q (must be 0..100)", fields[3])
+		if err != nil || corePct <= 0 || corePct > 100 {
+			return nil, fmt.Errorf("invalid MetaX HAMi core %q (must be 1..100)", fields[3])
 		}
 		entries = append(entries, model.AllocationEntry{
 			Vendor:             model.VendorMetaX,
 			ResourceName:       resName,
-			DeviceUID:          strings.TrimSpace(fields[0]),
-			VendorUUID:         strings.TrimSpace(fields[0]),
+			DeviceUID:          devID,
+			VendorUUID:         devID,
 			MemoryBytes:        memMiB * model.MiB,
 			ComputeBasisPoints: corePct * 100,
 			Source:             model.AllocationSourceHAMi,

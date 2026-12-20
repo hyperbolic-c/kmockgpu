@@ -7,6 +7,7 @@ import (
 	"os"
 
 	"github.com/hyperbolic-c/kmockgpu/pkg/fault"
+	"github.com/hyperbolic-c/kmockgpu/pkg/hw"
 	"github.com/hyperbolic-c/kmockgpu/pkg/l1"
 	"github.com/hyperbolic-c/kmockgpu/pkg/model"
 	"github.com/hyperbolic-c/kmockgpu/pkg/ownership"
@@ -299,7 +300,11 @@ func (p *MockNodeProfile) Validate() error {
 				seenSlot[slot.SlotKey] = true
 				devUIDs = append(devUIDs, model.ComputeDeviceUID(p.Metadata.Name, g.Name, slot.SlotKey, 0))
 				if slot.PCIBDF != "" {
-					bdfs = append(bdfs, slot.PCIBDF)
+					if err := hw.ValidatePCIBDF(slot.PCIBDF); err != nil {
+						errs = append(errs, fmt.Errorf("group %q slot[%d]: %w", g.Name, idx, err))
+					} else {
+						bdfs = append(bdfs, slot.PCIBDF)
+					}
 				}
 			}
 		}
