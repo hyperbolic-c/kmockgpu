@@ -1,9 +1,9 @@
 # kmockgpu 实施总进度追踪（PROGRESS）
 
-> **最后更新**：2026-12-20 | **当前基线提交**：`9944af6`（`main`）
+> **最后更新**：2026-12-23 | **当前基线提交**：`7d72927`（`main`）
 > **架构基线**：[docs/architecture.md](architecture.md)（v2.1）
 > **目标版本基线**：Kubernetes `v1.38.0`（Kind `v0.33.0` / `v1.37.0`、K3s `v1.37.4+k3s1`）、containerd `v2.4.3`、HAMi `v2.11.1`、NVIDIA Mokka `12eb12e`
-> **最新 CI 验证**：[GitHub Actions Run #50582176462](https://github.com/hyperbolic-c/kmockgpu/actions/runs/50582176462)（**5/5 Job 全绿**）
+> **最新 CI 验证**：[GitHub Actions Run #50592991653](https://github.com/hyperbolic-c/kmockgpu/actions/runs/50592991653)（**5/5 Job 全绿**）
 
 ---
 
@@ -22,7 +22,7 @@
 
 ## 2. E01 ~ E18 关键验收矩阵状态追踪
 
-> 状态严格区分：`E2E_PASS`（真集群 CI 实测） / `INTEGRATION_PASS`（多组件真实 UDS/gRPC/C `.so` 集成测试） / `UNIT_PASS` / `NATIVE_UNVERIFIED`（待真实上游组件黑盒 E2E） / `PLANNED`（Phase 3）。
+> 状态严格区分：`E2E_PASS`（真集群 CI 实测） / `INTEGRATION_PASS`（多组件真实 UDS/gRPC/C `.so` 集成测试） / `UNIT_PASS` / `NATIVE_UNVERIFIED`（待真实上游组件黑盒 E2E）。
 
 | 编号 | 验收场景 | 归属阶段 | 当前验证状态 | 覆盖测试 / 证据位置 |
 | :---: | :--- | :---: | :--- | :--- |
@@ -38,9 +38,9 @@
 | **E10** | 单卡 `device_lost` 分层收敛与逐卡核算无重复扣减 | Phase 1B | `INTEGRATION_PASS` | `tests/phase0`（`P0-T08`）、`tests/phase1b`、`tests/phase2`（模拟外部自愈闭环） |
 | **E11** | `driver_init_fail` 保持 PCI sysfs 正常、管理库 `Init()` 返回失败 | Phase 2 | `INTEGRATION_PASS` | `tests/phase2`（真实 C `libdcmi` + PCI sysfs）+ 混合厂商故障隔离（`codex_phase2_regression_test.go`） |
 | **E12** | 故障注入 -> 清除 -> 再注入独立递增 `Sequence` 与多订阅方游标 | Phase 1B | `INTEGRATION_PASS` | `tests/phase1b` |
-| **E13** | 4×32 GiB / 8×80 GiB 高显存最坏态 `proto.Size()` 预算 | Phase 1A/2 | `INTEGRATION_PASS` | `tests/phase0`（`P0-T07`）、`tests/phase1a`、7 份预设 Profile CI 校验 |
+| **E13** | 4×32 GiB / 8×80 GiB 高显存最坏态 `proto.Size()` 预算 | Phase 1A/2 | `INTEGRATION_PASS` | `tests/phase0`（`P0-T07`）、`tests/phase1a`、8 份预设 Profile CI 校验 |
 | **E14** | 未启 NRI 节点 L1 正常、启用 L2 明确拒绝（无 Webhook 伪装） | Phase 1A/1B | `UNIT_PASS` / K3s 真集群 `UNVERIFIED` | `tests/phase1a`、`tests/phase1b` |
-| **E15** | CDI 缺失/过期/篡改/Epoch 漂移/硬件 Revision 漂移 Fail-Closed | Phase 2 | `INTEGRATION_PASS` | `tests/phase2` + Agent HMAC 防篡改回归（`codex_phase2_regression_test.go`） |
+| **E15** | CDI 缺失/过期/篡改/Epoch 漂移/硬件 Revision 漂移 Fail-Closed | Phase 2/3 | `INTEGRATION_PASS` | `tests/phase2`、`codex_phase2_regression_test.go`、DRA Claim CDI 跨 Claim 防重放与 NRI 消费侧门禁（`codex_phase3_regression_test.go`） |
 | **E16** | 同卡池同时配置 DRA 与 Device Plugin 互斥拒绝 | Phase 3 | `INTEGRATION_PASS`（含省略引擎/大小写 BDF/运行时交集校验/外部插件隔离回归） | `tests/phase3/phase3_gates_test.go`、`tests/remediation/codex_phase3_regression_test.go`、`pkg/ownership/plan.go`、`api/v1alpha1/profile.go` |
 | **E17** | 卸载 `kmockgpu` DaemonSet 无残留 Socket/标签/注解/CDI | Phase 1A/2 | **`E2E_PASS`**（单节点 Kind） | Kind CI `helm uninstall` + `pre-delete` Hook 校验通过 |
 | **E18** | 多节点 `simulated` 故障日志零污染宿主机内核日志 | Phase 1B | `INTEGRATION_PASS` | `tests/phase1b` |
@@ -56,13 +56,14 @@
 | 2026-12-19 | `627ae80` -> `7db6687` | 修复 Mokka 相对输出路径、Linux inode 复用检测、新增 Helm `pre-delete` 卸载排空 Hook 解决 E17 RBAC 抢删竞态 | [Run #50453352805](https://github.com/hyperbolic-c/kmockgpu/actions/runs/50453352805) 4/4 PASS |
 | 2026-12-19 | `5b0fab1` | 完成 Phase 2 主体实现（MetaX/KunlunXin Codec、统一 L2 硬件底座、AllocWatch、CDI E15、C Shims `libdcmi.so`/`libmockfs.so`、E11、CI C Shim Job） | [Run #50455463008](https://github.com/hyperbolic-c/kmockgpu/actions/runs/50455463008) 5/5 PASS |
 | 2026-12-20 | `1154650` -> `9944af6` | 完成 Codex Phase 2 深度评审全部 **10 P0 / 15 P1 / 6 P2** 整改（全链路生产接线、RFC 6902 Patch-only RBAC、env-locked C Shim + 递归下降 JSON 解析 + MindCluster 11 符号、Agent HMAC CDI、Ticket TTL + PreCommitValidator、二级资源注册、Dockerfile/Helm 交付） | [Run #50582176462](https://github.com/hyperbolic-c/kmockgpu/actions/runs/50582176462) **5/5 PASS** |
-| 2026-12-20 | `working-tree` | 完成 Phase 3 主体实现与 Codex (`gpt-6.3-astra`) 深度审查全部 **15 P0 / 23 P1 / 12 P2** 整改（Controller-Agent ConfigMap/FaultIntent 生产闭环、Lease 选主与持久化 Checkpoint、DRA 多驱动/多请求隔离与并发事务、NRI 消费侧 E15 校验、ResourceSlice VAP、`E16` 省略引擎/BDF/运行时防线、单遍边界感知脱敏与严格 Golden/Diff 校验、KWOK 规模公式修复） | 本地 `go test -race ./tests/...` **7/7 PASS** |
+| 2026-12-20 | `7d72927` | 完成 Phase 3 主体实现与 Codex (`gpt-6.3-astra`) 深度审查全部 **15 P0 / 23 P1 / 12 P2** 整改（Controller-Agent ConfigMap/FaultIntent 生产闭环、Lease 选主与持久化 Checkpoint、DRA 多驱动/多请求隔离与并发事务、NRI 消费侧 E15 校验、ResourceSlice VAP、`E16` 省略引擎/BDF/运行时防线、单遍边界感知脱敏与严格 Golden/Diff 校验、KWOK 规模公式修复） | [Run #50592991653](https://github.com/hyperbolic-c/kmockgpu/actions/runs/50592991653) **5/5 PASS** |
 
 ---
 
 ## 4. 当前待推进事项（Next Steps）
 
-1. **Phase 3 深度评审与真集群原生组件 E2E**：
-   - 对 Phase 3 新增代码（CRD 控制器、DRA gRPC 插件、`kmock-capture`、KWOK 分片评估）进行深度代码评审；
-   - 在 CI 中新增 **HAMi `v2.11.1` 真调度器 L1-B E2E**、**containerd NRI 真运行时 L2 E2E**、**Kubernetes DRA 真 `ResourceClaim` E2E**、**CRD 控制器真集群 E2E** 与 **K3s `E14` E2E**，将 `NATIVE_UNVERIFIED` 项升级为真集群 `E2E_PASS`；
+1. **真集群原生组件 E2E（将 `NATIVE_UNVERIFIED` 升级为 `E2E_PASS`）**：
+   - 在 CI 中新增 **HAMi `v2.11.1` 真调度器 L1-B E2E**、**containerd NRI 真运行时 L2 E2E**、**Kubernetes DRA 真 `ResourceClaim` E2E**、**CRD 控制器真集群（CEL 准入 + Lease 选主 + Controller-Agent 同步）E2E** 与 **K3s `E14` E2E**；
+   - （可选）对 `7d72927` 整改后的 Phase 3 代码执行 Codex 二轮复审。
+2. **国产卡 L2 证据升级（Grade `[D]` -> `[B]`）**：
    - 获取 MetaX `mxsml.h` 与 KunlunXin `xpuml.h` 官方头文件（[acquisition-checklist.md](vendors/acquisition-checklist.md)）后，将两者的 L2 Shim 从 Grade `[D]` 升级至 Grade `[B]` 并放开 Schema 门禁。
