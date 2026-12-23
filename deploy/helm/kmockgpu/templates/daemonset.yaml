@@ -85,6 +85,12 @@ spec:
           ports:
             - name: metrics
               containerPort: {{ .Values.metrics.port }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 2
+            periodSeconds: 3
           volumeMounts:
             {{- if not .Values.controller.enabled }}
             - name: profile

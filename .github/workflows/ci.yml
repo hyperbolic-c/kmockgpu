@@ -446,18 +446,19 @@ jobs:
       - name: Verify controller-rendered ConfigMap, DRA ResourceSlice & E16 DP coexistence
         run: |
           NODE_NAME="$(kubectl get nodes -o jsonpath='{.items[0].metadata.name}')"
-          kubectl -n kmockgpu-system get configmap "kmockgpu-node-profile-${NODE_NAME}"
           for i in $(seq 1 30); do
-            slices="$(kubectl get resourceslices -l kmockgpu.io/managed-by=kmockgpu-dra -o jsonpath='{.items[*].spec.driver}')"
+            cm_ok="$(kubectl -n kmockgpu-system get configmap "kmockgpu-node-profile-${NODE_NAME}" -o jsonpath='{.metadata.name}' 2>/dev/null || true)"
+            slices="$(kubectl get resourceslices -l kmockgpu.io/managed-by=kmockgpu-dra -o jsonpath='{.items[*].spec.driver}' 2>/dev/null || true)"
             cap="$(kubectl get node "$NODE_NAME" -o jsonpath='{.status.capacity}')"
-            echo "Attempt $i slices=[$slices] cap=$cap"
-            if echo "$slices" | grep -q "gpu.nvidia.kmockgpu.io" && \
+            echo "Attempt $i cm=[$cm_ok] slices=[$slices] cap=$cap"
+            if [ -n "$cm_ok" ] && \
+               echo "$slices" | grep -q "gpu.nvidia.kmockgpu.io" && \
                echo "$cap" | grep -q '"huawei.com/Ascend910B4":"2"'; then
               if echo "$cap" | grep -q '"nvidia.com/gpu"'; then
                 echo "ERROR: E16 violation — DRA-owned NVIDIA group also published nvidia.com/gpu DP!"
                 exit 1
               fi
-              echo "DRA ResourceSlice + disjoint Ascend DP verified!"
+              echo "Controller ConfigMap + DRA ResourceSlice + disjoint Ascend DP verified!"
               exit 0
             fi
             sleep 2
@@ -686,8 +687,8 @@ jobs:
           logs2="$(kubectl logs hami-vgpu-pod-2)"
           echo "=== Pod 1 logs ===" && echo "$logs1"
           echo "=== Pod 2 logs ===" && echo "$logs2"
-          echo "$logs1" | grep -q '"memoryBytes":10737418240'
-          echo "$logs2" | grep -q '"memoryBytes":21474836480'
+          echo "$logs1" | grep -Eq '"memoryBytes":[[:space:]]*10737418240'
+          echo "$logs2" | grep -Eq '"memoryBytes":[[:space:]]*21474836480'
 
           alloc1="$(kubectl get pod hami-vgpu-pod-1 -o jsonpath='{.metadata.annotations.hami\.io/vgpu-devices-allocated}')"
           alloc2="$(kubectl get pod hami-vgpu-pod-2 -o jsonpath='{.metadata.annotations.hami\.io/vgpu-devices-allocated}')"
