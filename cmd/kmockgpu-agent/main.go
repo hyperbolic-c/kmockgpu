@@ -305,7 +305,10 @@ func runDynamicLifecycleAgent(
 	}
 	baseCfg.DRASliceStore = sliceStore
 	baseCfg.DRAClaimStore = dra.NewKubeClaimStore(clientset)
-	baseCfg.ObservedExternal = kube.DiscoverExternalPlugins(ctx, baseCfg.DevicePluginDir, clientset, baseCfg.NodeName, nil)
+	discoverExt := func(dCtx context.Context, kmockOwned map[string]bool) []ownership.ObservedExternalPlugin {
+		return kube.DiscoverExternalPlugins(dCtx, baseCfg.DevicePluginDir, clientset, baseCfg.NodeName, kmockOwned)
+	}
+	baseCfg.ObservedExternal = discoverExt(ctx, nil)
 
 	var lmRef atomic.Pointer[agent.LifecycleManager]
 	if watchPods {
@@ -336,6 +339,7 @@ func runDynamicLifecycleAgent(
 		AgentVersion:     agentVersion,
 		UninstallTimeout: uninstallTimeout,
 		StartAdminSock:   true,
+		DiscoverExternal: discoverExt,
 	})
 	if err != nil {
 		log.Fatalf("initialize dynamic LifecycleManager: %v", err)

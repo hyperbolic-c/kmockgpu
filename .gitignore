@@ -6,6 +6,9 @@
 /bin/
 /dist/
 /shims/build/
+/web/node_modules/
+/web/dist/
+/pkg/console/ui/dist/
 *.so
 *.so.*
 *.dylib

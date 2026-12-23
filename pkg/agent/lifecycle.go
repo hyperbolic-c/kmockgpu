@@ -67,6 +67,7 @@ type LifecycleOptions struct {
 	AgentVersion     string
 	UninstallTimeout time.Duration
 	StartAdminSock   bool
+	DiscoverExternal func(ctx context.Context, kmockOwned map[string]bool) []ownership.ObservedExternalPlugin
 	OnAgentStarted   func(na *NodeAgent)
 	OnAgentStopped   func()
 }
@@ -257,6 +258,18 @@ func (m *LifecycleManager) ReconcileProfile(ctx context.Context, target *Profile
 
 	cfg := m.baseCfg
 	cfg.Profile = target.Profile
+	if m.opts.DiscoverExternal != nil {
+		kmockOwned := make(map[string]bool)
+		for _, g := range target.Profile.Spec.AcceleratorGroups {
+			for _, r := range g.OwnershipPlan.Resources {
+				if r.Publisher == ownership.PublisherKmockGPU {
+					kmockOwned[r.ResourceName] = true
+				}
+			}
+		}
+		cfg.ObservedExternal = m.opts.DiscoverExternal(ctx, kmockOwned)
+		m.baseCfg.ObservedExternal = cfg.ObservedExternal
+	}
 	na, err := NewNodeAgent(cfg)
 	if err != nil {
 		m.phase = AgentPhaseError

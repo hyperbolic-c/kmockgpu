@@ -118,6 +118,69 @@ jobs:
             exit 1
           fi
 
+      - name: Verify Phase 4 Console (embedded UI) + Standalone UI toggle + VAP & least-privilege RBAC
+        run: |
+          rendered="$(helm template kmockgpu deploy/helm/kmockgpu -n kmockgpu-ci \
+            --set controller.enabled=true \
+            --set console.enabled=true)"
+          echo "$rendered" | grep -q "name: kmockgpu-console"
+          echo "$rendered" | grep -q "name: kmockgpu-console-auth"
+          echo "$rendered" | grep -q "kmockgpu-console-configmap-scope-kmockgpu-ci"
+          echo "$rendered" | grep -q -- "--ui-mode=embedded"
+          echo "$rendered" | grep -q -- "--allow-idle=true"
+          echo "$rendered" | grep -q -- "--console-deployment=kmockgpu-console"
+          if echo "$rendered" | grep -q "pods/eviction"; then
+            echo "ERROR: default console.allowPodDrain=false must NOT grant pods/eviction"
+            exit 1
+          fi
+          standalone="$(helm template kmockgpu deploy/helm/kmockgpu -n kmockgpu-ci \
+            --set controller.enabled=true \
+            --set console.enabled=true \
+            --set ui.standalone.enabled=true)"
+          echo "$standalone" | grep -q "name: kmockgpu-ui"
+          echo "$standalone" | grep -q -- "--ui-mode=disabled"
+          no_rbac="$(helm template kmockgpu deploy/helm/kmockgpu -n kmockgpu-ci \
+            --set rbac.create=false \
+            --set controller.enabled=true \
+            --set console.enabled=true)"
+          if echo "$no_rbac" | grep -q "kind: ClusterRole"; then
+            echo "ERROR: rbac.create=false must not emit ClusterRole for console/controller/agent"
+            exit 1
+          fi
+
+  console-ui-build-and-embed:
+    name: Phase 4 React UI Typecheck, Vitest, Vite Build & Go Embed (-tags embed_ui)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install UI dependencies, typecheck & run Vitest
+        run: |
+          if [ -f web/package-lock.json ]; then
+            npm --prefix web ci
+          else
+            npm --prefix web install --no-audit --no-fund
+          fi
+          make test-ui
+
+      - name: Build production UI bundle & embed into kmockgpu-console (-tags embed_ui)
+        run: |
+          make build-console-ui
+          ls -lh bin/kmockgpu-console pkg/console/ui/dist/index.html
+          go test -race -tags embed_ui -count=1 -v ./tests/phase4/...
+
   mokka-patch-and-strict-build:
     name: Pinned Mokka (12eb12e) Patch & Strict NVML Build
     runs-on: ubuntu-latest
@@ -872,3 +935,168 @@ jobs:
           kubectl -n kmockgpu-system get pods -o wide || true
           kubectl -n kmockgpu-system logs ds/kmockgpu-agent --tail=200 || true
           kubectl describe pod k3s-smoke-pod || true
+
+  kind-phase4-console-dynamic-e2e:
+    name: Kind Live E2E (Phase 4 Console+UI + Controller + Dynamic Idle/Reload Agent)
+    runs-on: ubuntu-latest
+    needs: [unit-and-integration, helm-lint-and-template, console-ui-build-and-embed]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Helm
+        uses: azure/setup-helm@v4
+
+      - name: Install kind v0.33.0 & kubectl
+        run: |
+          curl -sSLo /tmp/kind https://kind.sigs.k8s.io/dl/v0.33.0/kind-linux-amd64
+          chmod +x /tmp/kind
+          sudo mv /tmp/kind /usr/local/bin/kind
+
+      - name: Create Kind cluster
+        run: |
+          kind create cluster --name kmockgpu-phase4-e2e --wait 120s
+          kubectl get nodes -o wide
+
+      - name: Build & load kmockgpu image (with embedded React UI) into Kind
+        run: |
+          docker build -t kmockgpu:ci .
+          kind load docker-image kmockgpu:ci --name kmockgpu-phase4-e2e
+
+      - name: Deploy 3-instance platform (Console[UI] + Controller + Idle-ready Agent) with VAP
+        run: |
+          kubectl create namespace kmockgpu-system
+          helm install kmockgpu deploy/helm/kmockgpu \
+            --namespace kmockgpu-system \
+            --set image.repository=kmockgpu \
+            --set image.tag=ci \
+            --set image.pullPolicy=Never \
+            --set controller.enabled=true \
+            --set console.enabled=true \
+            --set console.authMode=token \
+            --set console.authToken=ci-phase4-secret-token \
+            --set agent.allowIdle=true \
+            --set validatingAdmissionPolicy.enabled=true \
+            --wait --timeout 180s
+          kubectl -n kmockgpu-system rollout status deploy/kmockgpu-console --timeout=120s
+          kubectl -n kmockgpu-system rollout status deploy/kmockgpu-controller --timeout=120s
+          kubectl -n kmockgpu-system rollout status ds/kmockgpu-agent --timeout=120s
+
+      - name: Verify Idle startup, Console auth/UI, dynamic GPU assignment, fault drill & return to Idle
+        run: |
+          NODE_NAME="$(kubectl get nodes -o jsonpath='{.items[0].metadata.name}')"
+          # 1. Verify Agent starts cleanly in Idle and reports kmockgpu-node-status-<node>.
+          for i in $(seq 1 30); do
+            st="$(kubectl -n kmockgpu-system get cm "kmockgpu-node-status-${NODE_NAME}" -o jsonpath='{.data.status\.json}' 2>/dev/null || true)"
+            if echo "$st" | grep -q '"phase":"Idle"'; then
+              echo "Agent cleanly entered Idle phase and published status ConfigMap!"
+              break
+            fi
+            if [ "$i" -eq 30 ]; then
+              echo "ERROR: timed out waiting for Idle status ConfigMap"
+              exit 1
+            fi
+            sleep 2
+          done
+
+          # 2. Port-forward Console and verify auth enforcement + embedded React UI + dynamic control loop.
+          kubectl -n kmockgpu-system port-forward svc/kmockgpu-console 18080:8080 >/tmp/pf.log 2>&1 &
+          PF_PID=$!
+          trap "kill $PF_PID 2>/dev/null || true" EXIT
+          for i in $(seq 1 20); do
+            if curl -sf http://127.0.0.1:18080/healthz >/dev/null; then break; fi
+            sleep 1
+          done
+
+          # Unauthenticated API must be rejected with 401.
+          code="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/api/v1/nodes)"
+          if [ "$code" != "401" ]; then
+            echo "ERROR: expected 401 for unauthenticated /api/v1/nodes, got $code"
+            exit 1
+          fi
+
+          # Root must serve real Vite-built embedded React UI.
+          html="$(curl -sf http://127.0.0.1:18080/)"
+          echo "$html" | grep -q '<div id="root"></div>'
+          echo "$html" | grep -q '<script type="module"'
+
+          AUTH="Authorization: Bearer ci-phase4-secret-token"
+          # 3. Assign 2x NVIDIA A100 L1 dynamically via Console API.
+          curl -sf -X PUT -H "$AUTH" -H "Content-Type: application/json" \
+            -d '{"groups":[{"presetID":"nvidia-a100-80g","count":2,"mode":"whole-card","fidelity":"l1"}]}' \
+            "http://127.0.0.1:18080/api/v1/nodes/${NODE_NAME}/gpu-config"
+
+          # Wait for kubelet capacity nvidia.com/gpu=2 AND Console overview totalDevices=2.
+          cap_ok=false
+          for i in $(seq 1 40); do
+            cap="$(kubectl get node "$NODE_NAME" -o jsonpath='{.status.capacity}')"
+            ov="$(curl -sf -H "$AUTH" http://127.0.0.1:18080/api/v1/overview)"
+            echo "Attempt $i cap=$cap ov=$ov"
+            if echo "$cap" | grep -q '"nvidia.com/gpu":"2"' && echo "$ov" | grep -q '"totalDevices":2'; then
+              cap_ok=true
+              break
+            fi
+            sleep 2
+          done
+          if [ "$cap_ok" != "true" ]; then
+            echo "ERROR: dynamic GPU assignment did not converge on kubelet & Console"
+            exit 1
+          fi
+
+          # 4. Inject device_lost via Console FaultPolicy API & verify healthyDevices drops to 1.
+          curl -sf -X POST -H "$AUTH" -H "Content-Type: application/json" \
+            -d "{\"apiVersion\":\"kmockgpu.io/v1alpha1\",\"kind\":\"MockFaultPolicy\",\"metadata\":{\"name\":\"ci-drill-lost\"},\"spec\":{\"enabled\":true,\"nodeNames\":[\"${NODE_NAME}\"],\"deviceSelector\":{\"vendor\":\"nvidia\",\"slotKeys\":[\"card-0\"]},\"faultType\":\"device_lost\"}}" \
+            http://127.0.0.1:18080/api/v1/fault-policies
+
+          fault_ok=false
+          for i in $(seq 1 30); do
+            ov="$(curl -sf -H "$AUTH" http://127.0.0.1:18080/api/v1/overview)"
+            if echo "$ov" | grep -q '"healthyDevices":1'; then
+              fault_ok=true
+              break
+            fi
+            sleep 2
+          done
+          if [ "$fault_ok" != "true" ]; then
+            echo "ERROR: fault injection did not reflect healthyDevices=1 in Console overview"
+            exit 1
+          fi
+
+          # 5. Remove GPU config via Console API -> verify Agent returns cleanly to Idle!
+          curl -sf -X DELETE -H "$AUTH" "http://127.0.0.1:18080/api/v1/nodes/${NODE_NAME}/gpu-config"
+          idle_ok=false
+          for i in $(seq 1 30); do
+            st="$(kubectl -n kmockgpu-system get cm "kmockgpu-node-status-${NODE_NAME}" -o jsonpath='{.data.status\.json}' 2>/dev/null || true)"
+            if echo "$st" | grep -q '"phase":"Idle"'; then
+              idle_ok=true
+              break
+            fi
+            sleep 2
+          done
+          if [ "$idle_ok" != "true" ]; then
+            echo "ERROR: node did not return to Idle after removing GPU config"
+            exit 1
+          fi
+
+          # 6. Verify graceful Helm uninstall (Console -> Controller -> Agent drain, zero residue).
+          kill $PF_PID 2>/dev/null || true
+          helm uninstall kmockgpu -n kmockgpu-system --wait
+          if kubectl -n kmockgpu-system get cm "kmockgpu-node-status-${NODE_NAME}" 2>/dev/null; then
+            echo "ERROR: residual kmockgpu-node-status ConfigMap remained after uninstall"
+            exit 1
+          fi
+          labels="$(kubectl get node "$NODE_NAME" -o jsonpath='{.metadata.labels}')"
+          if echo "$labels" | grep -q 'kmockgpu.io/managed'; then
+            echo "ERROR: residual kmockgpu managed labels remained after uninstall"
+            exit 1
+          fi
+          echo "Phase 4 full 3-instance dynamic Console+Controller+Agent Kind E2E PASSED!"
+
+      - name: Diagnostics on failure
+        if: failure()
+        run: |
+          kubectl get nodes -o yaml || true
+          kubectl -n kmockgpu-system get pods,cm -o wide || true
+          kubectl -n kmockgpu-system logs deploy/kmockgpu-console --tail=200 || true
+          kubectl -n kmockgpu-system logs deploy/kmockgpu-controller --tail=200 || true
+          kubectl -n kmockgpu-system logs ds/kmockgpu-agent --tail=200 || true
