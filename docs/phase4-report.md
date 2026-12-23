@@ -1,17 +1,18 @@
 # kmockgpu Phase 4 Delivery & Codex Remediation Report
 
 > **Target Architecture**: [console-ui-architecture.md](console-ui-architecture.md) (v1.0, Three-Instance Topology: `kmockgpu-console`[embedded React UI] + `kmockgpu-controller` + `kmockgpu-agent` DaemonSet)
-> **Honest Status Taxonomy**: Strictly separates `UNIT_PASS`, `INTEGRATION_PASS` (multi-component live HTTP/CRD/Controller/Lifecycle/UDS `-race` tests), `NATIVE_UNVERIFIED` (pending GitHub Actions live Node/Vite build & Kind Phase 4 E2E execution), and `E2E_PASS`.
+> **Latest Verified CI Run**: [GitHub Actions Run #51371543937](https://github.com/hyperbolic-c/kmockgpu/actions/runs/51371543937) on commit `2d724e3` (**10/10 Jobs PASS**)
+> **Honest Status Taxonomy**: Strictly separates `UNIT_PASS`, `INTEGRATION_PASS` (multi-component live HTTP/CRD/Controller/Lifecycle/UDS `-race` tests), `NATIVE_UNVERIFIED`, and `E2E_PASS` (live Kubernetes cluster CI verified).
 
 ---
 
 ## 1. Delivered Phase 4 Subsystems
 
-| Subsystem | Code & Wiring | Verification Status | Remaining CI / Live Gate |
+| Subsystem | Code & Wiring | Verification Status | CI Verification Evidence |
 | :--- | :--- | :--- | :--- |
-| **Phase 4A: Dynamic Agent Lifecycle (`Idle` / `Active` / `Reloading` / `Blocked` / `Error`) + Status & Override Sync** | [lifecycle.go](../pkg/agent/lifecycle.go), [status_reporter.go](../pkg/agent/status_reporter.go), [override_sync.go](../pkg/agent/override_sync.go), [cmd/kmockgpu-agent](../cmd/kmockgpu-agent/main.go), [kube_store.go](../pkg/controller/kube_store.go) | **`INTEGRATION_PASS`** (`-race`) | Live Kind `kind-phase4-console-dynamic-e2e` job (`NATIVE_UNVERIFIED`) |
-| **Phase 4B: `kmockgpu-console` API, 4-Vendor Presets, 5-Step Preflight, Auth (`token`/`none`), SSE & Helm** | [cmd/kmockgpu-console](../cmd/kmockgpu-console/main.go), [pkg/console](../pkg/console), [pkg/console/presets](../pkg/console/presets/presets.go), [console.yaml](../deploy/helm/kmockgpu/templates/console.yaml), [ui-standalone.yaml](../deploy/helm/kmockgpu/templates/ui-standalone.yaml), [validating-admission-policy.yaml](../deploy/helm/kmockgpu/templates/validating-admission-policy.yaml) | **`INTEGRATION_PASS`** (`-race`) | Live Helm template + Kind VAP impersonation CI gate (`NATIVE_UNVERIFIED`) |
-| **Phase 4C: Embedded React 18 + TypeScript + Ant Design Web UI (`go:embed`) & CI** | [web/](../web), [pkg/console/ui](../pkg/console/ui), [Dockerfile](../Dockerfile), [.dockerignore](../.dockerignore), [Makefile](../Makefile), [ci.yml](../.github/workflows/ci.yml) | **`INTEGRATION_PASS`** (`-tags embed_ui` verified; TS syntax verified) | GitHub Actions `console-ui-build-and-embed` (`npm install` + `tsc` + `vitest` + `vite build`) & `kind-phase4-console-dynamic-e2e` (`NATIVE_UNVERIFIED`) |
+| **Phase 4A: Dynamic Agent Lifecycle (`Idle` / `Active` / `Reloading` / `Blocked` / `Error`) + Status & Override Sync** | [lifecycle.go](../pkg/agent/lifecycle.go), [status_reporter.go](../pkg/agent/status_reporter.go), [override_sync.go](../pkg/agent/override_sync.go), [cmd/kmockgpu-agent](../cmd/kmockgpu-agent/main.go), [kube_store.go](../pkg/controller/kube_store.go) | **`E2E_PASS`** | Run `#51371543937` `kind-phase4-console-dynamic-e2e` (4m12s): Idle startup, 2-GPU live Pod blocking, 2→4 hot reload, `device_lost`, Active uninstall |
+| **Phase 4B: `kmockgpu-console` API, 4-Vendor Presets, 5-Step Preflight, Auth (`token`/`none`), SSE & Helm** | [cmd/kmockgpu-console](../cmd/kmockgpu-console/main.go), [pkg/console](../pkg/console), [pkg/console/presets](../pkg/console/presets/presets.go), [console.yaml](../deploy/helm/kmockgpu/templates/console.yaml), [ui-standalone.yaml](../deploy/helm/kmockgpu/templates/ui-standalone.yaml), [validating-admission-policy.yaml](../deploy/helm/kmockgpu/templates/validating-admission-policy.yaml) | **`E2E_PASS`** | Run `#51371543937` `helm-lint-and-template` (6s) + `kind-phase4-console-dynamic-e2e`: 401 auth, `readOnlyRootFilesystem` zero-disk preflight, 409 active Pod conflict, impersonated Console VAP denial |
+| **Phase 4C: Embedded React 18 + TypeScript + Ant Design Web UI (`go:embed`) & CI** | [web/](../web), [pkg/console/ui](../pkg/console/ui), [Dockerfile](../Dockerfile), [.dockerignore](../.dockerignore), [Makefile](../Makefile), [ci.yml](../.github/workflows/ci.yml) | **`E2E_PASS`** | Run `#51371543937` `console-ui-build-and-embed` (3m59s: `tsc`, `vitest`, `vite build`, `-tags embed_ui`) + `kind-phase4-console-dynamic-e2e` live `/` SPA verification |
 
 ---
 

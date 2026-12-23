@@ -1,9 +1,9 @@
 # kmockgpu 实施总进度追踪（PROGRESS）
 
-> **最后更新**：2026-12-23 | **当前基线提交**：`fac58a8`（`main`）
-> **架构基线**：[docs/architecture.md](architecture.md)（v2.1）
+> **最后更新**：2026-12-23 | **当前基线提交**：`2d724e3`（`main`）
+> **架构基线**：[docs/architecture.md](architecture.md)（v2.1）+ [docs/console-ui-architecture.md](console-ui-architecture.md)（v1.0）
 > **目标版本基线**：Kubernetes `v1.38.0`（Kind `v0.33.0` / `v1.37.0`、K3s `stable` 禁用 NRI）、containerd `v2.4.3`、HAMi `v2.11.1`、NVIDIA Mokka `12eb12e`
-> **最新 CI 验证**：[GitHub Actions Run #51334959877](https://github.com/hyperbolic-c/kmockgpu/actions/runs/51334959877)（**8/8 Job 全绿**）
+> **最新 CI 验证**：[GitHub Actions Run #51371543937](https://github.com/hyperbolic-c/kmockgpu/actions/runs/51371543937)（**10/10 Job 全绿**）
 
 ---
 
@@ -17,7 +17,7 @@
 | **Phase 1C** | 锁定版 NVIDIA Mokka (`12eb12e`) 最小严格隔离补丁、只读 `EmptyView`/`AllocationView`/`ManagementView`、`kmockgpu-nri` 常驻插件、同节点混部 | ✅ 完成 | ✅ 全部闭环 | `INTEGRATION_PASS` + Mokka `.so` CI 实编 `PASS`（真 containerd NRI L2 `NATIVE_UNVERIFIED`） | [phase1-report.md](phase1-report.md) |
 | **Phase 2** | MetaX（整卡 + sGPU）& KunlunXin（整卡 + vXPU）生产级 Codec 与从属资源注册、统一多厂商 L2 硬件渲染、Multi-Source `AllocWatch`、Agent 签名 CDI `E15`、多厂商 NRI、C11 `libkmock_client.a` + Ascend `libdcmi.so`（MindCluster 11 符号）+ `libmockfs.so`、Dockerfile/Helm 生产全接线、`E11` | ✅ 完成 | ✅ **10 P0 / 15 P1 / 6 P2 全部整改并 CI 全绿** | `INTEGRATION_PASS`（C `.so` `dlopen` 实测 + Docker 镜像内 Shim 校验 `PASS`；原生国产卡黑盒组件 `NATIVE_UNVERIFIED`） | [phase2-report.md](phase2-report.md) / [compatibility-matrix.md](compatibility-matrix.md) |
 | **Phase 3** | 集群级 CRD 控制器（`MockAcceleratorProfile` / `MockNodePool` / `MockFaultPolicy` + Lease 选主 + 持久化 Checkpoint + Agent 同步 + ConfigMap VAP 边界）、完整 K8s DRA（`ResourceSlice` + `NodePrepareResources`/`NodeUnprepareResources` + 重启恢复 + 请求级隔离 CDI + NRI 消费侧 `E15` + `E16` 互斥）、静态安全 OCI Hook（`cmd/kmockgpu-procfs-hook/`，Linux `>= 5.12` Mount API + `/proc/<pid>/root` 校验）、`kmock-capture` 四步取证与 `kmockctl diff`、KWOK HRW 分片评估 | ✅ 完成 | ✅ **一轮 15 P0 / 23 P1 / 12 P2 + 二轮复审 9 P0 / 关键 P1 全部闭环** | **Kind 真集群 `E2E_PASS`**（CRD 控制器 + DRA `ResourceSlice` + 真 `ResourceClaimTemplate` Pod CDI 注入 + `MockFaultPolicy` `acks.json` & Slice 剔除 + `E16` 共存 + `E17` 零残留卸载）+ Linux `procfs-hook --probe` 静态二进制 `PASS` | [phase3-report.md](phase3-report.md) / [phase3-kwok-evaluation.md](phase3-kwok-evaluation.md) |
-| **Phase 4** | 三实例可视化管控平台扩展（[console-ui-architecture.md](console-ui-architecture.md)）：`kmockgpu-agent` 动态 `Idle/Active/Reloading/Blocked/Error` 生命周期 + 节点状态节流回传 + 声明式遥测覆写同步 + `kmockgpu-console` API（4 厂商预设、5 步 Dry-Run 预检、`token/none` 鉴权 + CSRF、SSE）+ `go:embed` 内嵌 React 18/TS/AntD 五大页面 + Helm/VAP 强门禁 + Phase 4 CI | ✅ 完成 | ✅ **Codex (`gpt-6.3-astra`) 全量 11 P0 + 核心 P1/P2 整改并加锁回归测试** | **`INTEGRATION_PASS`**（全部 8 组 Go `-race` + `-tags embed_ui` 实测通过；GitHub Actions `console-ui-build-and-embed` 与 `kind-phase4-console-dynamic-e2e` 待线上 CI 运行验证 `NATIVE_UNVERIFIED`） | [phase4-report.md](phase4-report.md) / [console-ui-architecture.md](console-ui-architecture.md) |
+| **Phase 4** | 三实例可视化管控平台扩展（[console-ui-architecture.md](console-ui-architecture.md)）：`kmockgpu-agent` 动态 `Idle/Active/Reloading/Blocked/Error` 生命周期 + 节点状态节流回传 + 声明式遥测覆写同步 + `kmockgpu-console` API（4 厂商预设、5 步 Dry-Run 预检、`token/none` 鉴权 + CSRF、SSE）+ `go:embed` 内嵌 React 18/TS/AntD 五大页面 + Helm/VAP 强门禁 + Phase 4 CI | ✅ 完成 | ✅ **Codex (`gpt-6.3-astra`) 全量 11 P0 + 核心 P1/P2 整改并加锁回归测试** | **Kind 真集群 `E2E_PASS`**（React TS/Vitest/Vite + `go:embed` 实编通过；Kind 3 实例 `Idle` 启动、401 鉴权、内嵌 UI、动态下发 2 卡、真 2-GPU Pod 阻断 409、释放后 2→4 热重载、`device_lost` 演练、Console VAP 实测拒绝、Active 态直接 `helm uninstall` 零残留） | [phase4-report.md](phase4-report.md) / [console-ui-architecture.md](console-ui-architecture.md) |
 
 ---
 
@@ -59,6 +59,7 @@
 | 2026-12-20 | `1154650` -> `9944af6` | 完成 Codex Phase 2 深度评审全部 **10 P0 / 15 P1 / 6 P2** 整改 | [Run #50582176462](https://github.com/hyperbolic-c/kmockgpu/actions/runs/50582176462) 5/5 PASS |
 | 2026-12-20 | `7d72927` | 完成 Phase 3 主体实现与 Codex (`gpt-6.3-astra`) 一轮深度审查全部 **15 P0 / 23 P1 / 12 P2** 整改 | [Run #50592991653](https://github.com/hyperbolic-c/kmockgpu/actions/runs/50592991653) 5/5 PASS |
 | 2026-12-23 | `ac5a86c` -> `fac58a8` | 完成 `cmd/kmockgpu-procfs-hook/`（Linux `>= 5.12` Mount API 静态安全 OCI Hook）、三大真集群 CI E2E（Kind CRD+DRA、Kind 真实 HAMi `v2.11.1` 并发共享、K3s `E14`）、Codex (`gpt-6.3-astra`) 二轮复审全部 **9 P0** 与核心 P1/CI 整改、`ProtoSize` 零分配优化 | [Run #51334959877](https://github.com/hyperbolic-c/kmockgpu/actions/runs/51334959877) **8/8 PASS** |
+| 2026-12-23 | `b388695` -> `2d724e3` | 完成 Phase 4 三实例可视化管控平台（4A 动态 `Idle`/热重载 Agent + 状态回传/覆写同步；4B `kmockgpu-console` 4 厂商预设/5 步预检/鉴权/SSE/Helm/VAP；4C React 18+TS+AntD 内嵌 UI + Phase 4 CI）、Codex (`gpt-6.3-astra`) 11 P0 + 核心 P1/P2 整改、消除预检只读根文件系统 `/tmp` 写依赖 | [Run #51371543937](https://github.com/hyperbolic-c/kmockgpu/actions/runs/51371543937) **10/10 PASS** |
 
 ---
 
