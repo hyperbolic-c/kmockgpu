@@ -4,12 +4,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+	"syscall"
 
 	"github.com/hyperbolic-c/kmockgpu/pkg/model"
 )
@@ -510,9 +512,10 @@ func (r *UnifiedHardwareRenderer) BuildOverlayMountPlan(kernelMajor, kernelMinor
 	return plan
 }
 
-// Cleanup removes all staged read-only hardware surface artifacts cleanly (E17).
+// Cleanup removes all staged read-only hardware surface child artifacts while keeping rootDir itself
+// intact so mounted hostPath directories do not fail with EBUSY during L2 reload/uninstall (E17, Codex P1-10a).
 func (r *UnifiedHardwareRenderer) Cleanup() error {
-	return makeWritableAndRemoveAll(r.rootDir)
+	return removeChildrenWritable(r.rootDir)
 }
 
 func pciIdentityForDevice(d model.DeviceSpec, bdf string) PCIIdentity {
@@ -584,12 +587,35 @@ func writeReadOnly(path string, data []byte) error {
 	return os.Rename(tmp, path)
 }
 
+func removeChildrenWritable(root string) error {
+	if root == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	for _, entry := range entries {
+		if err := makeWritableAndRemoveAll(filepath.Join(root, entry.Name())); err != nil {
+			return err
+		}
+	}
+	// Remove empty dir when not a mount point; ignore EBUSY on active hostPath mount roots (Codex P1-10a).
+	if err := os.Remove(root); err != nil && !os.IsNotExist(err) && !errors.Is(err, syscall.EBUSY) {
+		return err
+	}
+	return nil
+}
+
 func makeWritableAndRemoveAll(root string) error {
 	if root == "" {
 		return nil
 	}
-	_ = filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
-		if err != nil {
+	_ = filepath.Walk(root, func(p string, info os.FileInfo, walkErr error) error {
+		if walkErr != nil {
 			return nil
 		}
 		if info.IsDir() {

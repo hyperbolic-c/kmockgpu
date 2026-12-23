@@ -70,7 +70,7 @@ var catalog = []Preset{
 		PowerLimitMilliWatts: 400000,
 		SMCount:              108,
 		L2Supported:          true,
-		L2Note:               "Supported via pinned Mokka strict-isolation bridge when NRI is enabled",
+		L2Note:               "Supported via pinned Mokka strict-isolation bridge when NRI & host Mokka driver are staged",
 		SupportedModes:       []AllocationMode{ModeWholeCard, ModeHAMi, ModeDRA},
 		DefaultCount:         4,
 		MaxRecommendedCount:  8,
@@ -91,7 +91,7 @@ var catalog = []Preset{
 		PowerLimitMilliWatts: 400000,
 		SMCount:              108,
 		L2Supported:          true,
-		L2Note:               "Supported via pinned Mokka strict-isolation bridge when NRI is enabled",
+		L2Note:               "Supported via pinned Mokka strict-isolation bridge when NRI & host Mokka driver are staged",
 		SupportedModes:       []AllocationMode{ModeWholeCard, ModeHAMi, ModeDRA},
 		DefaultCount:         4,
 		MaxRecommendedCount:  8,
@@ -112,7 +112,7 @@ var catalog = []Preset{
 		PowerLimitMilliWatts: 700000,
 		SMCount:              132,
 		L2Supported:          true,
-		L2Note:               "Supported via pinned Mokka strict-isolation bridge when NRI is enabled",
+		L2Note:               "Supported via pinned Mokka strict-isolation bridge when NRI & host Mokka driver are staged",
 		SupportedModes:       []AllocationMode{ModeWholeCard, ModeHAMi, ModeDRA},
 		DefaultCount:         8,
 		MaxRecommendedCount:  8,
@@ -133,7 +133,7 @@ var catalog = []Preset{
 		PowerLimitMilliWatts: 350000,
 		SMCount:              142,
 		L2Supported:          true,
-		L2Note:               "Supported via pinned Mokka strict-isolation bridge when NRI is enabled",
+		L2Note:               "Supported via pinned Mokka strict-isolation bridge when NRI & host Mokka driver are staged",
 		SupportedModes:       []AllocationMode{ModeWholeCard, ModeHAMi, ModeDRA},
 		DefaultCount:         4,
 		MaxRecommendedCount:  8,
@@ -226,18 +226,29 @@ func Get(id string) (Preset, bool) {
 }
 
 // BuildAcceleratorGroup compiles a high-level preset request into a strictly valid AcceleratorGroupSpec.
+// Rejects negative counts, negative memory factors, and invalid enums fail-closed (Codex P2-02).
 func BuildAcceleratorGroup(req GroupBuildRequest) (v1alpha1.AcceleratorGroupSpec, error) {
 	p, ok := Get(req.PresetID)
 	if !ok {
 		return v1alpha1.AcceleratorGroupSpec{}, fmt.Errorf("unknown preset %q", req.PresetID)
 	}
+	if req.Count < 0 {
+		return v1alpha1.AcceleratorGroupSpec{}, fmt.Errorf("count must be >= 0 (0 uses preset default), got %d", req.Count)
+	}
 	count := req.Count
-	if count <= 0 {
+	if count == 0 {
 		count = p.DefaultCount
 	}
 	if count > v1alpha1.MaxGroupCardCount {
 		return v1alpha1.AcceleratorGroupSpec{}, fmt.Errorf("count %d exceeds maximum %d", count, v1alpha1.MaxGroupCardCount)
 	}
+	if req.MemoryFactor < 0 {
+		return v1alpha1.AcceleratorGroupSpec{}, fmt.Errorf("memoryFactor must be >= 0, got %d", req.MemoryFactor)
+	}
+	if req.MaxInstances < 0 || req.MaxInstances > v1alpha1.MaxHAMiSplitCount {
+		return v1alpha1.AcceleratorGroupSpec{}, fmt.Errorf("maxInstances must be in [0, %d], got %d", v1alpha1.MaxHAMiSplitCount, req.MaxInstances)
+	}
+
 	mode := req.Mode
 	if mode == "" {
 		mode = ModeWholeCard
@@ -246,8 +257,14 @@ func BuildAcceleratorGroup(req GroupBuildRequest) (v1alpha1.AcceleratorGroupSpec
 	if fidelity == "" {
 		fidelity = ownership.FidelityL1
 	}
+	if fidelity != ownership.FidelityL1 && fidelity != ownership.FidelityL2 {
+		return v1alpha1.AcceleratorGroupSpec{}, fmt.Errorf("invalid fidelity %q (allowed: l1|l2)", fidelity)
+	}
 	if fidelity == ownership.FidelityL2 && !p.L2Supported {
 		return v1alpha1.AcceleratorGroupSpec{}, fmt.Errorf("preset %q does not support L2 fidelity: %s", p.ID, p.L2Note)
+	}
+	if req.NodePartitionMode != "" && req.NodePartitionMode != "hami-vnpu-core" && req.NodePartitionMode != "template" {
+		return v1alpha1.AcceleratorGroupSpec{}, fmt.Errorf("invalid nodePartitionMode %q (allowed: hami-vnpu-core|template)", req.NodePartitionMode)
 	}
 
 	groupName := strings.TrimSpace(req.GroupName)
@@ -274,11 +291,11 @@ func BuildAcceleratorGroup(req GroupBuildRequest) (v1alpha1.AcceleratorGroupSpec
 	}
 
 	maxInst := req.MaxInstances
-	if maxInst <= 0 {
+	if maxInst == 0 {
 		maxInst = 4
 	}
 	memFactor := req.MemoryFactor
-	if memFactor <= 0 {
+	if memFactor == 0 {
 		memFactor = computeSafeMemoryFactor(p.Vendor, mode, count, p.MemoryBytes)
 	}
 
@@ -453,22 +470,40 @@ func applyHAMiPreset(spec *v1alpha1.AcceleratorGroupSpec, p Preset, partitionMod
 	}
 }
 
-// computeSafeMemoryFactor selects the smallest integer memoryFactor >= 1 keeping worst-case
-// ListAndWatch protobuf payload safely under 3 MiB for virtual MiB resource pools (Ascend/MetaX/Kunlun).
+// computeSafeMemoryFactor selects the smallest integer memoryFactor >= 1 keeping actual vendor
+// ListAndWatch worst-case protobuf payload safely under 3 MiB (Codex P1-21, P1-22).
 func computeSafeMemoryFactor(vendor model.VendorID, mode AllocationMode, count int, memBytes uint64) int32 {
-	if mode != ModeHAMi || vendor == model.VendorNVIDIA {
+	if mode != ModeHAMi {
 		return 1
 	}
-	totalMiB := float64(count) * float64(memBytes) / (1024 * 1024)
-	// Worst-case protobuf size per virtual device entry with TopologyInfo is ~38 bytes.
-	// Stay comfortably below 3 MiB (3,145,728 bytes) -> ~75,000 virtual units max.
-	const safeMaxUnits = 70000.0
-	if totalMiB <= safeMaxUnits {
+	switch vendor {
+	case model.VendorAscend:
+		// Ascend memory virtual IDs are "am-%d" (~10 bytes + 21 proto bytes = ~32 bytes worst-case with topology).
+		// Target <= 80,000 units (< ~2.6 MiB, strictly below 3 MiB default budget).
+		totalMiB := float64(count) * float64(memBytes) / (1024 * 1024)
+		const safeMaxAscendUnits = 75000.0
+		if totalMiB <= safeMaxAscendUnits {
+			return 1
+		}
+		f := int32(math.Ceil(totalMiB / safeMaxAscendUnits))
+		if f < 2 {
+			f = 2
+		}
+		return f
+	case model.VendorKunlunXin:
+		// Kunlun vXPU memory registers per-MiB virtual units; cap safely below 3 MiB.
+		totalMiB := float64(count) * float64(memBytes) / (1024 * 1024)
+		const safeMaxKunlunUnits = 65000.0
+		if totalMiB <= safeMaxKunlunUnits {
+			return 1
+		}
+		f := int32(math.Ceil(totalMiB / safeMaxKunlunUnits))
+		if f < 2 {
+			f = 2
+		}
+		return f
+	default:
+		// NVIDIA vGPU (maxInstances slots) & MetaX sGPU (GiB units) never exceed MiB unit limits at factor=1.
 		return 1
 	}
-	factor := int32(math.Ceil(totalMiB / safeMaxUnits))
-	if factor < 2 {
-		factor = 2
-	}
-	return factor
 }

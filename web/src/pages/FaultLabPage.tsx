@@ -162,21 +162,29 @@ export function FaultLabPage() {
                     checkedChildren="生效"
                     unCheckedChildren="停用"
                     onChange={async (enabled) => {
-                      await api.updateFaultPolicy(r.metadata.name, {
-                        ...r,
-                        spec: { ...r.spec, enabled },
-                      });
-                      message.success(enabled ? '已重新激活策略' : '已停用并清除对应故障');
-                      void queryClient.invalidateQueries({ queryKey: ['fault-policies'] });
+                      try {
+                        await api.updateFaultPolicy(r.metadata.name, {
+                          ...r,
+                          spec: { ...r.spec, enabled },
+                        });
+                        message.success(enabled ? '已重新激活策略' : '已停用并清除对应故障');
+                        void queryClient.invalidateQueries({ queryKey: ['fault-policies'] });
+                      } catch (err) {
+                        message.error(err instanceof Error ? err.message : '更新策略失败');
+                      }
                     }}
                   />
                   <Popconfirm
                     title={`删除故障策略 ${r.metadata.name}？`}
                     description="Controller 将自动清理该策略注入的故障。"
                     onConfirm={async () => {
-                      await api.deleteFaultPolicy(r.metadata.name);
-                      message.success('已删除');
-                      void queryClient.invalidateQueries({ queryKey: ['fault-policies'] });
+                      try {
+                        await api.deleteFaultPolicy(r.metadata.name);
+                        message.success('已删除');
+                        void queryClient.invalidateQueries({ queryKey: ['fault-policies'] });
+                      } catch (err) {
+                        message.error(err instanceof Error ? err.message : '删除失败');
+                      }
                     }}
                   >
                     <Button size="small" danger icon={<DeleteOutlined />} />

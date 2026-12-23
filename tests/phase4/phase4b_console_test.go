@@ -16,7 +16,6 @@ import (
 	"github.com/hyperbolic-c/kmockgpu/pkg/console"
 	"github.com/hyperbolic-c/kmockgpu/pkg/console/presets"
 	"github.com/hyperbolic-c/kmockgpu/pkg/controller"
-	"github.com/hyperbolic-c/kmockgpu/pkg/l1"
 	"github.com/hyperbolic-c/kmockgpu/pkg/model"
 	"github.com/hyperbolic-c/kmockgpu/pkg/ownership"
 	corev1 "k8s.io/api/core/v1"
@@ -147,10 +146,10 @@ func TestPhase4B_PresetCatalogAllPresetsValidAndWithinProtoBudget(t *testing.T) 
 			if err := prof.Validate(); err != nil {
 				t.Fatalf("preset %s mode=%s failed strict Validate(): %v", p.ID, mode, err)
 			}
-			// Verify worst-case ListAndWatch proto.Size stays strictly within 3 MiB budget!
-			budget := g.Resources.Registration.MaxListAndWatchBytes
-			if budget <= 0 {
-				budget = l1.DefaultSafeListAndWatchBudget
+			// Verify ACTUAL worst-case ListAndWatch proto.Size via runtime vendor projection stays <= 3 MiB (Codex P1-21, P1-22)!
+			maxBytes, limitBytes, berr := console.EstimateProfileWorstCaseProtoBytes(prof)
+			if berr != nil {
+				t.Fatalf("preset %s mode=%s FAILED worst-case proto budget check (%d > %d): %v", p.ID, mode, maxBytes, limitBytes, berr)
 			}
 			if mode == presets.ModeHAMi && p.Vendor == model.VendorAscend {
 				if g.Resources.Registration.MemoryFactor < 2 {
@@ -321,9 +320,9 @@ func TestPhase4B_NodeGPUConfigDryRunConflictBlockingAndDelete(t *testing.T) {
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&nodeDetail)
 	resp.Body.Close()
-	if nodeDetail.Data.PoolName != "node-worker-1" || nodeDetail.Data.BindingMode != "per-node" {
-		t.Fatalf("expected worker-1 bound to per-node pool node-worker-1, got pool=%q mode=%q",
-			nodeDetail.Data.PoolName, nodeDetail.Data.BindingMode)
+	if nodeDetail.Data.PoolName != console.PerNodePoolName("worker-1") || nodeDetail.Data.BindingMode != "per-node" {
+		t.Fatalf("expected worker-1 bound to per-node pool %s, got pool=%q mode=%q",
+			console.PerNodePoolName("worker-1"), nodeDetail.Data.PoolName, nodeDetail.Data.BindingMode)
 	}
 
 	// 3. Creating an overlapping MockNodePool matching role=gpu-sim MUST be rejected with 409 Conflict!
@@ -331,7 +330,7 @@ func TestPhase4B_NodeGPUConfigDryRunConflictBlockingAndDelete(t *testing.T) {
 		"apiVersion": "kmockgpu.io/v1alpha1",
 		"kind": "MockNodePool",
 		"metadata": {"name": "overlapping-pool"},
-		"spec": {"profileRef": "node-worker-1-profile", "nodeSelector": {"role": "gpu-sim"}}
+		"spec": {"profileRef": "` + console.PerNodeProfileName("worker-1") + `", "nodeSelector": {"role": "gpu-sim"}}
 	}`
 	resp, err = http.Post(ts.URL+"/api/v1/node-pools", "application/json", strings.NewReader(overlapPool))
 	if err != nil {

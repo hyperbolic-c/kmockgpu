@@ -1,0 +1,14 @@
+.git
+.github
+bin/
+dist/
+shims/build/
+**/node_modules
+web/dist
+pkg/console/ui/dist
+k8s-test-infra/
+mock-device-plugin/
+*.test
+*.out
+coverage.txt
+.DS_Store

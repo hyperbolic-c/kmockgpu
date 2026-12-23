@@ -2,5 +2,5 @@ apiVersion: v2
 name: kmockgpu
 description: Unified multi-vendor GPU/NPU contract simulation framework for Kubernetes testing on CPU-only nodes
 type: application
-version: 0.1.0
-appVersion: "0.1.0-phase1"
+version: 0.2.0
+appVersion: "v0.2.0"

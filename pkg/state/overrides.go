@@ -16,6 +16,7 @@ import (
 // Explicit non-expired overrides ALWAYS take precedence over Synthetic Telemetry (never overwritten by AllocWatch).
 type DeviceTelemetryOverride struct {
 	OperationID          string    `yaml:"operationID" json:"operationID"`
+	Source               string    `yaml:"source,omitempty" json:"source,omitempty"` // "" / "manual" | "console" (Codex P1-12)
 	DeviceUID            string    `yaml:"deviceUID" json:"deviceUID"`
 	TemperatureMilliC    *int64    `yaml:"temperatureMilliC,omitempty" json:"temperatureMilliC,omitempty"`
 	PowerUsageMilliWatts *int64    `yaml:"powerUsageMilliWatts,omitempty" json:"powerUsageMilliWatts,omitempty"`
@@ -89,6 +90,35 @@ func (s *OverridesStore) Upsert(ov DeviceTelemetryOverride, expectedRevision uin
 		return nil, err
 	}
 	return cur, nil
+}
+
+// DeleteIfSource atomically deletes an override for deviceUID ONLY if its persisted Source matches expectedSource
+// (preventing console sync from wiping a newer manual kmockctl override on the same device; Codex P1-12).
+func (s *OverridesStore) DeleteIfSource(deviceUID, expectedSource string, now time.Time) (bool, *OverridesFile, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	unlock, err := s.acquireFlock()
+	if err != nil {
+		return false, nil, err
+	}
+	defer unlock()
+
+	cur, err := s.loadLocked(now)
+	if err != nil {
+		return false, nil, err
+	}
+	existing, ok := cur.Devices[deviceUID]
+	if !ok || existing.Source != expectedSource {
+		return false, cur, nil
+	}
+	delete(cur.Devices, deviceUID)
+	cur.Revision++
+	cur.UpdatedAt = now.UTC()
+	if err := s.saveAtomicLocked(cur); err != nil {
+		return false, nil, err
+	}
+	return true, cur, nil
 }
 
 // Delete removes an explicit override for deviceUID.

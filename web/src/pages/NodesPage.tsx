@@ -99,7 +99,7 @@ export function NodesPage({ allowPodDrain }: { allowPodDrain: boolean }) {
     if (!configNode) return;
     setSubmitting(true);
     try {
-      const res = await api.setNodeGPUConfig(configNode.name, buildPayload(), true);
+      const res = await api.dryRunNodeGPUConfig(configNode.name, buildPayload());
       setPreflight(res);
     } catch (err) {
       message.error(err instanceof Error ? err.message : '预检失败');
@@ -112,7 +112,7 @@ export function NodesPage({ allowPodDrain }: { allowPodDrain: boolean }) {
     if (!configNode) return;
     setSubmitting(true);
     try {
-      await api.setNodeGPUConfig(configNode.name, buildPayload(), false);
+      await api.setNodeGPUConfig(configNode.name, buildPayload());
       message.success(`已向节点 ${configNode.name} 下发 GPU 配置，等待 Agent 收敛`);
       setConfigNode(null);
       setPreflight(null);
@@ -130,7 +130,7 @@ export function NodesPage({ allowPodDrain }: { allowPodDrain: boolean }) {
 
   const handleRemoveConfig = async (nodeName: string) => {
     try {
-      await api.deleteNodeGPUConfig(nodeName, false);
+      await api.deleteNodeGPUConfig(nodeName);
       message.success(`已移除节点 ${nodeName} 的独立 GPU 配置，Agent 将回归 Idle 待机`);
       void queryClient.invalidateQueries({ queryKey: ['nodes'] });
       void queryClient.invalidateQueries({ queryKey: ['overview'] });
@@ -562,7 +562,10 @@ export function NodesPage({ allowPodDrain }: { allowPodDrain: boolean }) {
               style={{ width: '100%' }}
               placeholder="选择集群中已有的 MockAcceleratorProfile"
               value={selectedProfileRef || undefined}
-              onChange={(v) => setSelectedProfileRef(v)}
+              onChange={(v) => {
+                setSelectedProfileRef(v);
+                setPreflight(null);
+              }}
               options={(profilesQuery.data ?? []).map((p) => ({
                 value: p.metadata.name,
                 label: `${p.metadata.name} (${p.spec.acceleratorGroups.map((g) => `${g.count}×${g.model}`).join(' + ')})`,
@@ -580,7 +583,10 @@ export function NodesPage({ allowPodDrain }: { allowPodDrain: boolean }) {
                       <Button
                         size="small"
                         danger
-                        onClick={() => setGroups(groups.filter((_, i) => i !== idx))}
+                        onClick={() => {
+                          setGroups(groups.filter((_, i) => i !== idx));
+                          setPreflight(null);
+                        }}
                       >
                         移除
                       </Button>
@@ -658,12 +664,13 @@ export function NodesPage({ allowPodDrain }: { allowPodDrain: boolean }) {
                 block
                 type="dashed"
                 icon={<PlusOutlined />}
-                onClick={() =>
+                onClick={() => {
                   setGroups([
                     ...groups,
                     { presetID: 'ascend-910b4-32g', count: 2, mode: 'whole-card', fidelity: 'l1' },
-                  ])
-                }
+                  ]);
+                  setPreflight(null);
+                }}
               >
                 添加异构加速卡组（支持同节点多厂商混部）
               </Button>
@@ -720,10 +727,14 @@ export function NodesPage({ allowPodDrain }: { allowPodDrain: boolean }) {
               danger
               onClick={async () => {
                 if (!overrideTarget) return;
-                await api.deleteDeviceOverride(overrideTarget.node, overrideTarget.dev.uid);
-                message.success('已清除人工覆写');
-                setOverrideTarget(null);
-                void queryClient.invalidateQueries({ queryKey: ['nodes'] });
+                try {
+                  await api.deleteDeviceOverride(overrideTarget.node, overrideTarget.dev.uid);
+                  message.success('已清除人工覆写');
+                  setOverrideTarget(null);
+                  void queryClient.invalidateQueries({ queryKey: ['nodes'] });
+                } catch (err) {
+                  message.error(err instanceof Error ? err.message : '清除覆写失败');
+                }
               }}
             >
               清除覆写

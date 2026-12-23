@@ -313,6 +313,10 @@ func (a *NodeAgent) CommitHAMiAllocationSet(ctx context.Context, set *model.Allo
 	}
 
 	a.mu.Lock()
+	if a.draining {
+		a.mu.Unlock()
+		return "", ErrAgentDraining
+	}
 	// Idempotency guard (P0-10): if this AllocationSet UID is already committed, return its dir without double-deduction!
 	if existing, ok := a.allocSets[set.UID]; ok && existing.Phase == model.AllocationPhaseRunning {
 		dir := a.uds.AllocationDir(existing.UID)

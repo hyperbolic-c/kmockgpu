@@ -337,6 +337,10 @@ func (a *NodeAgent) LookupDRADevice(driverName, poolName, deviceName string) (mo
 // so restarting the agent NEVER replays a phantom allocation!
 func (a *NodeAgent) CommitDRAAllocation(_ context.Context, set model.AllocationSet) (string, error) {
 	a.mu.Lock()
+	if a.draining {
+		a.mu.Unlock()
+		return "", ErrAgentDraining
+	}
 	if existing, ok := a.allocSets[set.UID]; ok {
 		dir := a.uds.AllocationDir(existing.UID)
 		a.mu.Unlock()

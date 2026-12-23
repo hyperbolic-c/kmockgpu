@@ -162,6 +162,12 @@ spec:
            'kmockgpu.io/managed-by' in oldObject.metadata.labels && oldObject.metadata.labels['kmockgpu.io/managed-by'] == 'kmockgpu-agent' &&
            'kmockgpu.io/resource-kind' in oldObject.metadata.labels && oldObject.metadata.labels['kmockgpu.io/resource-kind'] == 'node-status') :
           (object.metadata.namespace == '{{ .Release.Namespace }}' &&
+           !has(object.binaryData) &&
+           (!has(object.immutable) || object.immutable == false) &&
+           (request.operation != 'UPDATE' || (
+             (!has(object.metadata.finalizers) && !has(oldObject.metadata.finalizers) || object.metadata.finalizers == oldObject.metadata.finalizers) &&
+             (!has(object.metadata.ownerReferences) && !has(oldObject.metadata.ownerReferences) || object.metadata.ownerReferences == oldObject.metadata.ownerReferences)
+           )) &&
            (
              (request.operation == 'UPDATE' &&
               object.metadata.name == 'kmockgpu-node-faults-' + request.userInfo.extra['authentication.kubernetes.io/node-name'][0] &&
@@ -179,10 +185,14 @@ spec:
               has(object.metadata.labels) &&
               'kmockgpu.io/managed-by' in object.metadata.labels && object.metadata.labels['kmockgpu.io/managed-by'] == 'kmockgpu-agent' &&
               'kmockgpu.io/resource-kind' in object.metadata.labels && object.metadata.labels['kmockgpu.io/resource-kind'] == 'node-status' &&
-              'kmockgpu.io/target-node' in object.metadata.labels && object.metadata.labels['kmockgpu.io/target-node'] == request.userInfo.extra['authentication.kubernetes.io/node-name'][0] &&
+              (request.operation != 'UPDATE' || (
+                has(oldObject.metadata.labels) &&
+                'kmockgpu.io/managed-by' in oldObject.metadata.labels && oldObject.metadata.labels['kmockgpu.io/managed-by'] == 'kmockgpu-agent' &&
+                'kmockgpu.io/resource-kind' in oldObject.metadata.labels && oldObject.metadata.labels['kmockgpu.io/resource-kind'] == 'node-status'
+              )) &&
               (has(object.data) ? object.data : {}).all(k, k == 'status.json'))
            ))
-      message: "kmockgpu-agent may only UPDATE acks.json on kmockgpu-node-faults-<node> or manage status.json on kmockgpu-node-status-<node>."
+      message: "kmockgpu-agent may only UPDATE acks.json on kmockgpu-node-faults-<node> or manage status.json on its own kmockgpu-node-status-<node>."
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
@@ -221,11 +231,20 @@ spec:
            'kmockgpu.io/resource-kind' in oldObject.metadata.labels && oldObject.metadata.labels['kmockgpu.io/resource-kind'] == 'node-overrides') :
           (object.metadata.namespace == '{{ .Release.Namespace }}' &&
            object.metadata.name.startsWith('kmockgpu-node-overrides-') &&
+           !has(object.binaryData) &&
+           (!has(object.immutable) || object.immutable == false) &&
            has(object.metadata.labels) &&
            'kmockgpu.io/managed-by' in object.metadata.labels && object.metadata.labels['kmockgpu.io/managed-by'] == 'kmockgpu-console' &&
            'kmockgpu.io/resource-kind' in object.metadata.labels && object.metadata.labels['kmockgpu.io/resource-kind'] == 'node-overrides' &&
+           (request.operation != 'UPDATE' || (
+             has(oldObject.metadata.labels) &&
+             'kmockgpu.io/managed-by' in oldObject.metadata.labels && oldObject.metadata.labels['kmockgpu.io/managed-by'] == 'kmockgpu-console' &&
+             'kmockgpu.io/resource-kind' in oldObject.metadata.labels && oldObject.metadata.labels['kmockgpu.io/resource-kind'] == 'node-overrides' &&
+             (!has(object.metadata.finalizers) && !has(oldObject.metadata.finalizers) || object.metadata.finalizers == oldObject.metadata.finalizers) &&
+             (!has(object.metadata.ownerReferences) && !has(oldObject.metadata.ownerReferences) || object.metadata.ownerReferences == oldObject.metadata.ownerReferences)
+           )) &&
            (has(object.data) ? object.data : {}).all(k, k == 'overrides.json'))
-      message: "kmockgpu-console may only create, update, or delete kmockgpu-node-overrides-* ConfigMaps in its namespace."
+      message: "kmockgpu-console may only create, update, or delete its own kmockgpu-node-overrides-* ConfigMaps in its namespace."
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

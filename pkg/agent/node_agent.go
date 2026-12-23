@@ -28,6 +28,9 @@ import (
 	"github.com/hyperbolic-c/kmockgpu/pkg/vendors/defaults"
 )
 
+// ErrAgentDraining is returned when a NodeAgent is atomically draining for profile reload or removal (Codex P0-03).
+var ErrAgentDraining = errors.New("kmockgpu-agent is draining for profile reload; allocation rejected")
+
 // NodeMetadataClient abstracts patching & cleaning up ONLY kmockgpu-managed Node labels/annotations (E17).
 type NodeMetadataClient interface {
 	PatchManagedMetadata(ctx context.Context, nodeName string, labels, annotations map[string]string) error
@@ -150,6 +153,9 @@ type NodeAgent struct {
 	managedAnnos     []string
 	controllerFaults map[string]FaultIntentAck                // Controller-owned fault acks (preserves sequence & protects manual faults; Codex P1-08/P1-09)
 	consoleOverrides map[string]state.DeviceTelemetryOverride // Console-owned overrides (protects manual kmockctl overrides; Phase 4A)
+	overridesDirty   bool                                     // Retries Publish() on next sync if previous publish failed (Codex P1-13)
+	draining         bool                                     // Atomic reload admission gate rejecting new Allocate/Commit calls (Codex P0-03)
+	inFlightAllocs   int                                      // Number of concurrent in-flight allocations/ticket promotions (Codex P0-03)
 }
 
 // NewNodeAgent performs fail-closed startup validation (Profile -> Doctor -> OwnershipPlan -> Inventory -> WAL)
@@ -552,8 +558,18 @@ type AllocationTicket struct {
 func (a *NodeAgent) handleContainerAllocate(ctx context.Context, req l1.RawAllocateRequest) (l1.ContainerAllocateResponse, error) {
 	// Route 1: Resource belongs to a registered HAMi TxCoordinator (primary OR secondary resource! P0-04, P0-11).
 	a.mu.Lock()
+	if a.draining {
+		a.mu.Unlock()
+		return l1.ContainerAllocateResponse{}, ErrAgentDraining
+	}
+	a.inFlightAllocs++
 	coord := a.txCoordsByRes[req.ResourceName]
 	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		a.inFlightAllocs--
+		a.mu.Unlock()
+	}()
 	if coord != nil {
 		resp, err := coord.Allocate(ctx, ledger.AllocateCall{
 			PodUID:        req.PodUID,
@@ -741,14 +757,20 @@ func (a *NodeAgent) mintAllocationTicket(req l1.RawAllocateRequest) (l1.Containe
 }
 
 // BindAllocationTicket binds a previously minted two-stage kubelet AllocationTicket to an authoritative
-// (PodUID, ContainerName) once Pod Informer / PodResources confirms container identity (P0-02).
+// (PodUID, ContainerName) once Pod Informer / PodResources confirms container identity (P0-02, Codex P0-03).
 func (a *NodeAgent) BindAllocationTicket(ctx context.Context, ticketID, podUID, namespace, podName, containerName string) (l1.ContainerAllocateResponse, error) {
 	a.mu.Lock()
+	if a.draining {
+		a.mu.Unlock()
+		return l1.ContainerAllocateResponse{}, ErrAgentDraining
+	}
 	tkt, ok := a.pendingTickets[ticketID]
 	if !ok {
 		a.mu.Unlock()
 		return l1.ContainerAllocateResponse{}, fmt.Errorf("allocation ticket %q not found or already consumed", ticketID)
 	}
+	// Hold inFlightAllocs across ticket promotion so BeginDrainForReload NEVER observes a zero-blocker gap (Codex P0-03)!
+	a.inFlightAllocs++
 	delete(a.pendingTickets, ticketID)
 	for _, devID := range tkt.DeviceIDs {
 		if devSpec, found := a.findDeviceLocked(devID); found {
@@ -757,7 +779,13 @@ func (a *NodeAgent) BindAllocationTicket(ctx context.Context, ticketID, podUID, 
 	}
 	a.mu.Unlock()
 
-	return a.handleContainerAllocate(ctx, l1.RawAllocateRequest{
+	defer func() {
+		a.mu.Lock()
+		a.inFlightAllocs--
+		a.mu.Unlock()
+	}()
+
+	resp, err := a.handleContainerAllocate(ctx, l1.RawAllocateRequest{
 		ResourceName:  tkt.ResourceName,
 		DeviceIDs:     tkt.DeviceIDs,
 		PodUID:        podUID,
@@ -765,16 +793,49 @@ func (a *NodeAgent) BindAllocationTicket(ctx context.Context, ticketID, podUID, 
 		PodName:       podName,
 		ContainerName: containerName,
 	})
+	if err != nil {
+		// Restore ticket if promotion failed so active reservation is never silently lost.
+		a.mu.Lock()
+		a.pendingTickets[ticketID] = tkt
+		for _, devID := range tkt.DeviceIDs {
+			if devSpec, found := a.findDeviceLocked(devID); found {
+				_ = a.faultEngine.RecordAllocation(devSpec.Identity.UID, devSpec.AllocatableMemBytes, devSpec.ComputeBasisPoints)
+			}
+		}
+		a.mu.Unlock()
+		return l1.ContainerAllocateResponse{}, err
+	}
+	return resp, nil
 }
 
-// ReapExpiredTickets reclaims quota held by unconsumed two-stage kubelet AllocationTickets past TicketTTL (P0-05).
+// ReapExpiredTickets reclaims quota held by unconsumed two-stage kubelet AllocationTickets past TicketTTL (P0-05),
+// preserving tickets whose devices are still actively observed in live AllocWatch snapshots (Codex P0-01).
 func (a *NodeAgent) ReapExpiredTickets(now time.Time) int {
+	observedDevs := make(map[string]bool)
+	if a.allocWatch != nil {
+		for _, s := range a.allocWatch.MergedSnapshot() {
+			for _, e := range s.Entries {
+				observedDevs[e.DeviceUID] = true
+			}
+		}
+	}
+
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
 	reaped := 0
 	for tid, tkt := range a.pendingTickets {
 		if now.Sub(tkt.CreatedAt) >= a.ticketTTL {
+			stillObserved := false
+			for _, devID := range tkt.DeviceIDs {
+				if devSpec, found := a.findDeviceLocked(devID); found && observedDevs[devSpec.Identity.UID] {
+					stillObserved = true
+					break
+				}
+			}
+			if stillObserved {
+				continue
+			}
 			for _, devID := range tkt.DeviceIDs {
 				if devSpec, found := a.findDeviceLocked(devID); found {
 					_ = a.faultEngine.ReleaseAllocation(devSpec.Identity.UID, devSpec.AllocatableMemBytes, devSpec.ComputeBasisPoints)
@@ -785,6 +846,33 @@ func (a *NodeAgent) ReapExpiredTickets(now time.Time) int {
 		}
 	}
 	return reaped
+}
+
+// BeginDrainForReload atomically closes the allocation admission gate and verifies zero active allocations,
+// zero pending tickets, and zero in-flight allocations before permitting profile reload/removal (Codex P0-03).
+func (a *NodeAgent) BeginDrainForReload() ([]BlockingPodInfo, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	blockers := a.activeBlockingPodsLocked()
+	if len(blockers) > 0 || a.inFlightAllocs > 0 {
+		if a.inFlightAllocs > 0 && len(blockers) == 0 {
+			blockers = append(blockers, BlockingPodInfo{
+				PodUID:        "in-flight-allocate",
+				PodName:       "in-flight-kubelet-allocate",
+				ContainerName: "pending",
+			})
+		}
+		return blockers, false
+	}
+	a.draining = true
+	return nil, true
+}
+
+// CancelDrain reopens the allocation admission gate if a reload is aborted before Uninstall.
+func (a *NodeAgent) CancelDrain() {
+	a.mu.Lock()
+	a.draining = false
+	a.mu.Unlock()
 }
 
 // BindTicketByDevices reconciles an observed (PodUID, ContainerName, ResourceName, DeviceIDs) from PodResources/Informer
@@ -1166,13 +1254,16 @@ type metadataSurface struct{ agent *NodeAgent }
 func (m *metadataSurface) Name() string        { return "node_metadata" }
 func (m *metadataSurface) Stage() SurfaceStage { return StagePublish }
 func (m *metadataSurface) Apply(ctx context.Context, view model.ImmutableView) error {
+	// Codex P0-09: Kubernetes label values are strictly capped at 63 chars; store bounded hash label + full annotation!
+	fullProfileName := m.agent.cfg.Profile.Metadata.Name
 	labels := map[string]string{
 		"kmockgpu.io/managed": "true",
-		"kmockgpu.io/profile": m.agent.cfg.Profile.Metadata.Name,
+		"kmockgpu.io/profile": BoundedLabelValue(fullProfileName),
 	}
 	annos := map[string]string{
-		"kmockgpu.io/revision": fmt.Sprintf("%d", view.Revision),
-		"kmockgpu.io/epoch":    fmt.Sprintf("%d", view.AgentEpoch),
+		"kmockgpu.io/profile-name": fullProfileName,
+		"kmockgpu.io/revision":     fmt.Sprintf("%d", view.Revision),
+		"kmockgpu.io/epoch":        fmt.Sprintf("%d", view.AgentEpoch),
 	}
 	for _, g := range m.agent.cfg.Profile.Spec.AcceleratorGroups {
 		labels[fmt.Sprintf("kmockgpu.io/vendor.%s", g.Vendor)] = "true"

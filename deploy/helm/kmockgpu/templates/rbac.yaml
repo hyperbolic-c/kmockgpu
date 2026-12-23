@@ -1,3 +1,6 @@
+{{- if and .Values.controller.enabled .Values.rbac.create (not .Values.validatingAdmissionPolicy.enabled) }}
+{{- fail "controller.enabled=true with rbac.create=true requires validatingAdmissionPolicy.enabled=true to confine kmockgpu-agent ConfigMap mutations (Codex P0-11)" }}
+{{- end }}
 {{- if .Values.rbac.create }}
 apiVersion: v1
 kind: ServiceAccount
@@ -25,6 +28,11 @@ rules:
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list", "watch", "patch"]
+  {{- else if .Values.controller.enabled }}
+  # Read-only Pod observation for dynamic lifecycle PodResources -> PodUID resolution (Codex P0-01: zero Pod patch authority!).
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
   {{- end }}
   {{- if .Values.dra.enabled }}
   # Required for Phase 3 Kubernetes DRA ResourceSlice publication & ResourceClaim preparation (P1-11 least-privilege).

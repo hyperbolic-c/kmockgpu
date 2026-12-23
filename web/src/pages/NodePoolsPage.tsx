@@ -20,15 +20,27 @@ import { APIError, api } from '../api/client';
 import { PreflightPanel } from '../components/PreflightPanel';
 import type { MockNodePool, PreflightResult } from '../types/api';
 
-function parseSelectorText(text: string): Record<string, string> {
+export function parseSelectorTextStrict(text: string): Record<string, string> {
   const out: Record<string, string> = {};
   for (const part of text.split(',')) {
     const trimmed = part.trim();
     if (!trimmed) continue;
     const eq = trimmed.indexOf('=');
-    if (eq > 0) {
-      out[trimmed.slice(0, eq).trim()] = trimmed.slice(eq + 1).trim();
+    if (eq <= 0) {
+      throw new Error(`无效的标签表达式 "${trimmed}"（格式必须为 key=value）`);
     }
+    const k = trimmed.slice(0, eq).trim();
+    const v = trimmed.slice(eq + 1).trim();
+    if (!k) {
+      throw new Error(`无效的标签键 "${trimmed}"`);
+    }
+    if (k in out) {
+      throw new Error(`重复的标签键 "${k}"`);
+    }
+    out[k] = v;
+  }
+  if (Object.keys(out).length === 0) {
+    throw new Error('至少需要一个合法的 key=value 标签选择器');
   }
   return out;
 }
@@ -50,7 +62,7 @@ export function NodePoolsPage() {
       metadata: { name: vals.name.trim() },
       spec: {
         profileRef: vals.profileRef,
-        nodeSelector: parseSelectorText(vals.selectorText || ''),
+        nodeSelector: parseSelectorTextStrict(vals.selectorText || ''),
         paused: Boolean(vals.paused),
       },
     };
@@ -182,10 +194,14 @@ export function NodePoolsPage() {
                   <Popconfirm
                     title={`删除节点池 ${r.metadata.name}？`}
                     onConfirm={async () => {
-                      await api.deleteNodePool(r.metadata.name);
-                      message.success('已删除');
-                      void queryClient.invalidateQueries({ queryKey: ['node-pools'] });
-                      void queryClient.invalidateQueries({ queryKey: ['nodes'] });
+                      try {
+                        await api.deleteNodePool(r.metadata.name);
+                        message.success('已删除');
+                        void queryClient.invalidateQueries({ queryKey: ['node-pools'] });
+                        void queryClient.invalidateQueries({ queryKey: ['nodes'] });
+                      } catch (err) {
+                        message.error(err instanceof Error ? err.message : '删除失败');
+                      }
                     }}
                   >
                     <Button size="small" danger icon={<DeleteOutlined />} />
@@ -215,7 +231,7 @@ export function NodePoolsPage() {
         ]}
       >
         <Space direction="vertical" style={{ width: '100%' }}>
-          <Form form={form} layout="vertical">
+          <Form form={form} layout="vertical" onValuesChange={() => setPreview(null)}>
             <Form.Item name="name" label="节点池名称" rules={[{ required: true }]}>
               <Input placeholder="例如：pool-a100-training" />
             </Form.Item>

@@ -2,10 +2,12 @@ package mokka
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/hyperbolic-c/kmockgpu/pkg/model"
 )
@@ -255,22 +257,35 @@ func writeReadOnlyCDISpec(cdiDir, driverRoot string, gpus []PhysicalGPU) (string
 	return cdiPath, nil
 }
 
-// CleanupDriverTree restores writable directory bits on read-only staged dirs and removes all L2 Mokka artifacts (E01/E17).
+// CleanupDriverTree restores writable directory bits on read-only staged dirs and removes child L2 Mokka artifacts
+// while keeping the mounted driverRoot directory itself intact to avoid hostPath EBUSY errors (E01/E17, Codex P1-10a).
 func CleanupDriverTree(driverRoot, cdiDir string) error {
 	if driverRoot != "" {
-		_ = filepath.Walk(driverRoot, func(p string, info os.FileInfo, err error) error {
-			if err != nil {
-				return nil
-			}
-			if info.IsDir() {
-				_ = os.Chmod(p, 0o755)
-			} else {
-				_ = os.Chmod(p, 0o644)
-			}
-			return nil
-		})
-		if err := os.RemoveAll(driverRoot); err != nil {
+		entries, err := os.ReadDir(driverRoot)
+		if err != nil && !os.IsNotExist(err) {
 			return err
+		}
+		if err == nil {
+			_ = filepath.Walk(driverRoot, func(p string, info os.FileInfo, walkErr error) error {
+				if walkErr != nil {
+					return nil
+				}
+				if info.IsDir() {
+					_ = os.Chmod(p, 0o755)
+				} else {
+					_ = os.Chmod(p, 0o644)
+				}
+				return nil
+			})
+			for _, entry := range entries {
+				if rerr := os.RemoveAll(filepath.Join(driverRoot, entry.Name())); rerr != nil {
+					return rerr
+				}
+			}
+			// Remove empty dir when not a mount point; ignore EBUSY on active hostPath mount roots (Codex P1-10a).
+			if rerr := os.Remove(driverRoot); rerr != nil && !os.IsNotExist(rerr) && !errors.Is(rerr, syscall.EBUSY) {
+				return rerr
+			}
 		}
 	}
 	if cdiDir != "" {

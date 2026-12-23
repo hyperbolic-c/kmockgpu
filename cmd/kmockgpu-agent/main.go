@@ -311,30 +311,32 @@ func runDynamicLifecycleAgent(
 	baseCfg.ObservedExternal = discoverExt(ctx, nil)
 
 	var lmRef atomic.Pointer[agent.LifecycleManager]
-	if watchPods {
-		kubeStore := kube.NewKubeClusterStore(clientset, baseCfg.NodeName, func(podUID string) {
-			lm := lmRef.Load()
-			if lm == nil {
-				return
-			}
-			if na := lm.ActiveAgent(); na != nil {
-				if rerr := na.ReleasePod(podUID); rerr != nil {
-					log.Printf("release deleted pod %s error: %v", podUID, rerr)
-				}
-			}
-			if uerr := lm.OnPodReleased(ctx); uerr != nil {
-				log.Printf("post-release unblock reconcile error: %v", uerr)
-			}
-		})
-		if err := kubeStore.Start(ctx); err != nil {
-			log.Fatalf("sync pod informer cache: %v", err)
+	// Codex P0-01: ALWAYS run read-only node-filtered Pod Informer in dynamic mode so PodResources observations
+	// resolve to authoritative PodUIDs and whole-card GPU workloads never lose lifecycle protection after ticket TTL!
+	// HAMi Pod annotation patching remains separately gated on watchPods (rbac.l1bHAMiEnabled).
+	kubeStore := kube.NewKubeClusterStore(clientset, baseCfg.NodeName, func(podUID string) {
+		lm := lmRef.Load()
+		if lm == nil {
+			return
 		}
-		baseCfg.ClusterStore = kubeStore
+		if na := lm.ActiveAgent(); na != nil {
+			if rerr := na.ReleasePod(podUID); rerr != nil {
+				log.Printf("release deleted pod %s error: %v", podUID, rerr)
+			}
+		}
+		if uerr := lm.OnPodReleased(ctx); uerr != nil {
+			log.Printf("post-release unblock reconcile error: %v", uerr)
+		}
+	})
+	if err := kubeStore.Start(ctx); err != nil {
+		log.Fatalf("sync pod informer cache: %v", err)
 	}
+	baseCfg.ClusterStore = kubeStore
 
 	reporter := agent.NewStatusReporter(clientset, namespace, baseCfg.NodeName, releaseName, statusHeartbeat)
 	lm, err := agent.NewLifecycleManager(baseCfg, agent.LifecycleOptions{
 		AllowIdle:        true,
+		HAMiSupported:    watchPods,
 		StatusReporter:   reporter,
 		AgentVersion:     agentVersion,
 		UninstallTimeout: uninstallTimeout,
@@ -347,8 +349,11 @@ func runDynamicLifecycleAgent(
 	lmRef.Store(lm)
 
 	// Initial sync (succeeds cleanly into Idle if no profile exists yet).
+	var initialReady atomic.Bool
 	if serr := lm.SyncProfileFromKube(ctx, clientset, namespace); serr != nil {
 		log.Printf("WARNING: initial profile sync on node %s: %v", baseCfg.NodeName, serr)
+	} else {
+		initialReady.Store(true)
 	}
 	if na := lm.ActiveAgent(); na != nil {
 		_ = na.SyncFaultIntentsFromConfigMap(ctx, clientset, namespace)
@@ -358,7 +363,7 @@ func runDynamicLifecycleAgent(
 		log.Printf("WARNING: initial node status report failed: %v", rerr)
 	}
 
-	// Start HTTP /metrics + /healthz + /readyz server.
+	// Start HTTP /metrics + /healthz + /readyz server (Codex P1-11: gate /readyz on real init/lifecycle readiness!).
 	mux := http.NewServeMux()
 	mux.HandleFunc("/metrics", lm.ServeMetrics)
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -366,8 +371,14 @@ func runDynamicLifecycleAgent(
 		_, _ = fmt.Fprintln(w, "ok")
 	})
 	mux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) {
+		ph := lm.Phase()
+		if !initialReady.Load() || ph == agent.AgentPhaseError {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = fmt.Fprintf(w, "not ready (phase=%s)\n", ph)
+			return
+		}
 		w.WriteHeader(http.StatusOK)
-		_, _ = fmt.Fprintf(w, "ready (phase=%s)\n", lm.Phase())
+		_, _ = fmt.Fprintf(w, "ready (phase=%s)\n", ph)
 	})
 	srv := &http.Server{
 		Addr:              metricsAddr,
@@ -421,9 +432,10 @@ func runDynamicLifecycleAgent(
 		}
 	}()
 
-	// Main dynamic controller sync loop (Profile + Faults + Overrides + Throttled Status Report).
+	// Main dynamic controller sync loop (Profile + Faults + Overrides + Idle capability refresh + Throttled Status Report).
 	syncTicker := time.NewTicker(syncInterval)
 	defer syncTicker.Stop()
+	lastCapProbe := time.Now()
 	for {
 		select {
 		case <-ctx.Done():
@@ -440,8 +452,14 @@ func runDynamicLifecycleAgent(
 			log.Println("kmockgpu-agent cleanly uninstalled.")
 			return
 		case <-syncTicker.C:
+			if lm.Phase() == agent.AgentPhaseIdle && time.Since(lastCapProbe) >= 30*time.Second {
+				lm.RefreshCapabilities(ctx)
+				lastCapProbe = time.Now()
+			}
 			if err := lm.SyncProfileFromKube(ctx, clientset, namespace); err != nil {
 				log.Printf("WARNING: sync profile ConfigMap failed: %v", err)
+			} else {
+				initialReady.Store(true)
 			}
 			if na := lm.ActiveAgent(); na != nil {
 				if ferr := na.SyncFaultIntentsFromConfigMap(ctx, clientset, namespace); ferr != nil {
@@ -480,9 +498,17 @@ func pollPodResourcesLoop(ctx context.Context, podResourcesSock string, getAgent
 			}
 			if aw := na.AllocWatch(); aw != nil {
 				aw.IngestPodResources(obs)
+				// Codex P0-02: Group complete multi-GPU device slices per (PodUID, ContainerName, ResourceName)
+				// instead of passing singleton device slices so multi-GPU AllocationTickets bind reliably!
 				for _, set := range aw.MergedSnapshot() {
+					byRes := make(map[string][]string)
 					for _, ent := range set.Entries {
-						_, _ = na.BindTicketByDevices(ctx, set.PodUID, set.Namespace, set.PodName, set.ContainerName, ent.ResourceName, []string{ent.DeviceUID})
+						byRes[ent.ResourceName] = append(byRes[ent.ResourceName], ent.DeviceUID)
+					}
+					for resName, devUIDs := range byRes {
+						if _, berr := na.BindTicketByDevices(ctx, set.PodUID, set.Namespace, set.PodName, set.ContainerName, resName, devUIDs); berr != nil {
+							log.Printf("WARNING: bind ticket (%s/%s %s %v) failed: %v", set.Namespace, set.PodName, resName, devUIDs, berr)
+						}
 					}
 				}
 			}
@@ -534,21 +560,48 @@ func runPreDeleteDrain(ctx context.Context, kubeconfig, namespace, consoleDeploy
 	drainCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	// Phase 4: Delete Console Deployment first so no new CRDs/overrides are created during uninstall.
+	// Phase 4 (Codex P1-11c): Sequentially delete & WAIT for Console -> Controller -> Agent termination!
+	waitPodsGone := func(labelSelector, component string) error {
+		t := time.NewTicker(500 * time.Millisecond)
+		defer t.Stop()
+		for {
+			pods, lerr := cs.CoreV1().Pods(namespace).List(drainCtx, metav1.ListOptions{LabelSelector: labelSelector})
+			if lerr != nil {
+				return fmt.Errorf("list %s pods: %w", component, lerr)
+			}
+			if len(pods.Items) == 0 {
+				return nil
+			}
+			select {
+			case <-drainCtx.Done():
+				return fmt.Errorf("timed out waiting for %d %s pod(s) to terminate: %w", len(pods.Items), component, drainCtx.Err())
+			case <-t.C:
+			}
+		}
+	}
+
 	if consoleDeploy != "" {
-		if err := cs.AppsV1().Deployments(namespace).Delete(drainCtx, consoleDeploy, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+		fg := metav1.DeletePropagationForeground
+		if err := cs.AppsV1().Deployments(namespace).Delete(drainCtx, consoleDeploy, metav1.DeleteOptions{PropagationPolicy: &fg}); err != nil && !apierrors.IsNotFound(err) {
 			return fmt.Errorf("delete console deployment %s/%s: %w", namespace, consoleDeploy, err)
 		}
-		log.Printf("pre-delete drain: deleted console deployment %s/%s", namespace, consoleDeploy)
+		log.Printf("pre-delete drain: deleted console deployment %s/%s; waiting for console pods to terminate...", namespace, consoleDeploy)
+		if err := waitPodsGone("app.kubernetes.io/name="+consoleDeploy, "console"); err != nil {
+			return err
+		}
 	}
 
 	// P2-05: Quiesce & delete controller Deployment BEFORE draining agent DaemonSet so controller cannot
 	// recreate ConfigMaps or fault intents while agents are shutting down!
 	if controllerDeploy != "" {
-		if err := cs.AppsV1().Deployments(namespace).Delete(drainCtx, controllerDeploy, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+		fg := metav1.DeletePropagationForeground
+		if err := cs.AppsV1().Deployments(namespace).Delete(drainCtx, controllerDeploy, metav1.DeleteOptions{PropagationPolicy: &fg}); err != nil && !apierrors.IsNotFound(err) {
 			return fmt.Errorf("delete controller deployment %s/%s: %w", namespace, controllerDeploy, err)
 		}
-		log.Printf("pre-delete drain: deleted controller deployment %s/%s", namespace, controllerDeploy)
+		log.Printf("pre-delete drain: deleted controller deployment %s/%s; waiting for controller pods to terminate...", namespace, controllerDeploy)
+		if err := waitPodsGone("app.kubernetes.io/name="+controllerDeploy, "controller"); err != nil {
+			return err
+		}
 	}
 
 	// P2-03: Fetch target DaemonSet UID for safe delete precondition (prevents deleting an unrelated release's DS!).

@@ -16,13 +16,35 @@ export function PreflightPanel({ result }: { result: PreflightResult | null }) {
       <Alert
         type={result.ok ? 'success' : 'error'}
         showIcon
-        message={result.ok ? '5 步预检通过，可安全下发' : '预检未通过（Fail-Closed 拦截）'}
+        message={
+          result.ok
+            ? `已完成 ${result.checks.length} 项预检且全部通过，可安全下发`
+            : '预检未通过（Fail-Closed 拦截）'
+        }
         description={
           result.requiresDrain && result.blockingPods?.length
             ? `检测到 ${result.blockingPods.length} 个活动 GPU Pod 正在占用该节点，须先排空负载后再修改或移除配置。`
             : undefined
         }
       />
+
+      {result.matchedNodes && result.matchedNodes.length > 0 && (
+        <Alert
+          type="info"
+          message={`命中节点 (${result.matchedNodes.length})`}
+          description={result.matchedNodes.join(', ')}
+        />
+      )}
+
+      {result.conflictedNodes && result.conflictedNodes.length > 0 && (
+        <Alert
+          type="error"
+          message="节点池重叠冲突"
+          description={result.conflictedNodes
+            .map((c) => `${c.nodeName}: [${c.pools.join(', ')}]`)
+            .join(' ; ')}
+        />
+      )}
 
       {result.budgetLimitBytes > 0 && (
         <div>

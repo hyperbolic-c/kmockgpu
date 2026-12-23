@@ -1,4 +1,16 @@
 {{- if .Values.console.enabled }}
+{{- if not .Values.controller.enabled }}
+{{- fail "console.enabled=true requires controller.enabled=true so CRD changes reconcile to nodes (Codex P1-11b)" }}
+{{- end }}
+{{- if and .Values.rbac.create (not .Values.validatingAdmissionPolicy.enabled) }}
+{{- fail "console.enabled=true with rbac.create=true requires validatingAdmissionPolicy.enabled=true to confine ConfigMap mutations (Codex P0-11)" }}
+{{- end }}
+{{- if and (eq .Values.console.authMode "none") (not .Values.console.insecureAllowAnonymous) }}
+{{- fail "console.authMode=none requires explicit console.insecureAllowAnonymous=true (Codex P1-06d)" }}
+{{- end }}
+{{- if and (eq .Values.console.authMode "none") .Values.console.ingress.enabled }}
+{{- fail "refusing to expose unauthenticated console (authMode=none) over Ingress (Codex P1-06d)" }}
+{{- end }}
 {{- if .Values.rbac.create }}
 apiVersion: v1
 kind: ServiceAccount
@@ -15,9 +27,13 @@ rules:
     resources: ["mockacceleratorprofiles", "mocknodepools", "mockfaultpolicies"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   - apiGroups: [""]
-    resources: ["nodes", "pods"]
+    resources: ["nodes"]
     verbs: ["get", "list", "watch"]
   {{- if .Values.console.allowPodDrain }}
+  # Codex P1-09b: Pod lookup & eviction granted ONLY when console.allowPodDrain=true.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get"]
   - apiGroups: [""]
     resources: ["pods/eviction"]
     verbs: ["create"]
@@ -46,7 +62,7 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: ["configmaps"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+    verbs: ["get", "list", "watch", "create", "update", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -62,9 +78,27 @@ subjects:
     name: kmockgpu-console
     namespace: {{ .Release.Namespace }}
 {{- end }}
+{{- $authSecretChecksum := "" }}
 {{- if and (eq .Values.console.authMode "token") (not .Values.console.existingSecret) }}
----
 {{- $existing := lookup "v1" "Secret" .Release.Namespace "kmockgpu-console-auth" }}
+{{- $tok := "" }}
+{{- if .Values.console.authToken }}
+{{- $tok = .Values.console.authToken | b64enc }}
+{{- else if and $existing $existing.data (hasKey $existing.data "token") }}
+{{- $tok = index $existing.data "token" }}
+{{- else }}
+{{- $tok = randAlphaNum 32 | b64enc }}
+{{- end }}
+{{- $ckey := "" }}
+{{- if .Values.console.cookieSigningKey }}
+{{- $ckey = .Values.console.cookieSigningKey | b64enc }}
+{{- else if and $existing $existing.data (hasKey $existing.data "cookie-key") }}
+{{- $ckey = index $existing.data "cookie-key" }}
+{{- else }}
+{{- $ckey = randAlphaNum 48 | b64enc }}
+{{- end }}
+{{- $authSecretChecksum = printf "%s:%s" $tok $ckey | sha256sum }}
+---
 apiVersion: v1
 kind: Secret
 metadata:
@@ -75,13 +109,8 @@ metadata:
     app.kubernetes.io/instance: {{ .Release.Name }}
 type: Opaque
 data:
-  {{- if .Values.console.authToken }}
-  token: {{ .Values.console.authToken | b64enc | quote }}
-  {{- else if and $existing $existing.data (hasKey $existing.data "token") }}
-  token: {{ index $existing.data "token" | quote }}
-  {{- else }}
-  token: {{ randAlphaNum 32 | b64enc | quote }}
-  {{- end }}
+  token: {{ $tok | quote }}
+  cookie-key: {{ $ckey | quote }}
 {{- end }}
 ---
 apiVersion: apps/v1
@@ -103,6 +132,11 @@ spec:
       labels:
         app.kubernetes.io/name: kmockgpu-console
         app.kubernetes.io/instance: {{ .Release.Name }}
+      {{- if $authSecretChecksum }}
+      annotations:
+        # Triggers automatic rollout when managed auth Secret rotates (Codex P1-06b).
+        checksum/auth-secret: {{ $authSecretChecksum | quote }}
+      {{- end }}
     spec:
       serviceAccountName: kmockgpu-console
       securityContext:
@@ -123,7 +157,7 @@ spec:
             - "--release-name={{ .Release.Name }}"
             - "--listen-addr=:{{ .Values.console.port }}"
             - "--auth-mode={{ .Values.console.authMode }}"
-            {{- if eq .Values.console.authMode "none" }}
+            {{- if and (eq .Values.console.authMode "none") .Values.console.insecureAllowAnonymous }}
             - "--insecure-allow-anonymous=true"
             {{- end }}
             - "--allow-pod-drain={{ .Values.console.allowPodDrain }}"
@@ -142,6 +176,12 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.console.existingSecret | default "kmockgpu-console-auth" }}
                   key: token
+            - name: KMOCKGPU_COOKIE_SIGNING_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.console.existingSecret | default "kmockgpu-console-auth" }}
+                  key: cookie-key
+                  optional: true
           {{- end }}
           ports:
             - name: http

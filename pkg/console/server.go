@@ -2,6 +2,8 @@ package console
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,22 +24,29 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 )
 
-const maxRequestBodyBytes = 1 << 20 // 1 MiB
+const (
+	maxRequestBodyBytes = 1 << 20 // 1 MiB
+	maxOverrideTempMC   = 150000  // 150 °C
+	maxOverridePowerMW  = 2000000 // 2000 W
+	maxOverrideTTLSec   = 86400   // 24h
+)
 
 var invalidDNSChars = regexp.MustCompile(`[^a-z0-9-]+`)
 
 // Config configures the kmockgpu-console HTTP server.
 type Config struct {
-	Store          Store
-	Namespace      string
-	ClusterName    string
-	AuthMode       AuthMode
-	AuthToken      string
-	AllowAnonymous bool
-	SecureCookie   bool
-	AllowPodDrain  bool
-	UIMode         ui.Mode
-	Version        string
+	Store                Store
+	Namespace            string
+	ClusterName          string
+	AuthMode             AuthMode
+	AuthToken            string
+	CookieSigningKey     string
+	AllowAnonymous       bool
+	SecureCookie         bool
+	AllowPodDrain        bool
+	StatusStaleThreshold time.Duration
+	UIMode               ui.Mode
+	Version              string
 }
 
 // Server serves the Console REST API, SSE stream, and embedded React UI.
@@ -62,7 +71,10 @@ func NewServer(cfg Config) (*Server, error) {
 	if cfg.Version == "" {
 		cfg.Version = "v0.2.0"
 	}
-	auth, err := newAuthenticator(cfg.AuthMode, cfg.AuthToken, cfg.AllowAnonymous, cfg.SecureCookie)
+	if cfg.StatusStaleThreshold <= 0 {
+		cfg.StatusStaleThreshold = DefaultStatusStaleThreshold
+	}
+	auth, err := newAuthenticator(cfg.AuthMode, cfg.AuthToken, cfg.CookieSigningKey, cfg.AllowAnonymous, cfg.SecureCookie)
 	if err != nil {
 		return nil, err
 	}
@@ -76,7 +88,7 @@ func NewServer(cfg Config) (*Server, error) {
 	return s, nil
 }
 
-// Handler returns the root http.Handler wrapped with auth and security headers.
+// Handler returns the root http.Handler wrapped with auth, CSRF, audit, and security headers.
 func (s *Server) Handler() http.Handler {
 	return s.auth.middleware(s.mux)
 }
@@ -84,13 +96,23 @@ func (s *Server) Handler() http.Handler {
 // EventHub returns the SSE event broadcaster.
 func (s *Server) EventHub() *EventHub { return s.events }
 
+// Close gracefully closes all active SSE subscriber streams.
+func (s *Server) Close() { s.events.Close() }
+
 func (s *Server) registerRoutes() {
-	// Probes & UI runtime config
+	// Probes & UI runtime config (Codex P1-11: /readyz verifies K8s Store reachability!)
 	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = fmt.Fprintln(w, "ok")
 	})
-	s.mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
+	s.mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		defer cancel()
+		if err := s.cfg.Store.Ping(ctx); err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = fmt.Fprintf(w, "not ready: kubernetes store unavailable: %v\n", err)
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = fmt.Fprintln(w, "ready")
 	})
@@ -157,7 +179,6 @@ func (s *Server) registerRoutes() {
 
 // --- DTOs ---
 
-// NodeDetail merges Kubernetes Node metadata, Agent NodeStatusDoc, and MockNodePool binding.
 type NodeDetail struct {
 	Name            string                                   `json:"name"`
 	Ready           bool                                     `json:"ready"`
@@ -178,7 +199,6 @@ type NodeDetail struct {
 	FaultAcks       map[string]agent.FaultIntentAck          `json:"faultAcks,omitempty"`
 }
 
-// OverviewSummary powers the Console Overview dashboard.
 type OverviewSummary struct {
 	TotalNodes        int                              `json:"totalNodes"`
 	ActiveMockNodes   int                              `json:"activeMockNodes"`
@@ -203,7 +223,6 @@ type VendorSummary struct {
 	Allocated int `json:"allocated"`
 }
 
-// NodeGPUConfigRequest configures a single node via high-level preset groups or an existing ProfileRef.
 type NodeGPUConfigRequest struct {
 	ProfileRef string                      `json:"profileRef,omitempty"`
 	Groups     []presets.GroupBuildRequest `json:"groups,omitempty"`
@@ -232,10 +251,9 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	details, profiles, pools, faults, err := s.aggregateCluster(ctx)
+	details, profiles, pools, faults, err := s.aggregateCluster(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "CLUSTER_QUERY_FAILED", err.Error(), nil)
+		writeError(w, http.StatusServiceUnavailable, "CLUSTER_QUERY_FAILED", err.Error(), nil)
 		return
 	}
 	ov := OverviewSummary{
@@ -262,7 +280,17 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 			ov.ErrorNodes++
 		}
 		if n.Status != nil {
-			ov.ActiveAllocations += len(n.Status.Allocations)
+			// Codex P1-25: Derive allocated device counts strictly from authoritative AllocationSets (NOT telemetry overrides!).
+			allocatedDevUIDs := make(map[string]bool)
+			for _, alloc := range n.Status.Allocations {
+				if alloc.Phase == model.AllocationPhaseReleased || alloc.Phase == model.AllocationPhaseRevoked || alloc.Phase == model.AllocationPhaseFailed {
+					continue
+				}
+				ov.ActiveAllocations++
+				for _, ent := range alloc.Entries {
+					allocatedDevUIDs[ent.DeviceUID] = true
+				}
+			}
 			for _, d := range n.Status.Devices {
 				ov.TotalDevices++
 				vs := ov.ByVendor[d.Vendor]
@@ -271,7 +299,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 					ov.HealthyDevices++
 					vs.Healthy++
 				}
-				if d.AllocatedMemoryBytes > 0 || d.AllocatedComputeBP > 0 {
+				if allocatedDevUIDs[d.UID] {
 					ov.AllocatedDevices++
 					vs.Allocated++
 				}
@@ -286,7 +314,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 	details, _, _, _, err := s.aggregateCluster(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "LIST_NODES_FAILED", err.Error(), nil)
+		writeError(w, http.StatusServiceUnavailable, "LIST_NODES_FAILED", err.Error(), nil)
 		return
 	}
 	writeJSON(w, http.StatusOK, details)
@@ -296,7 +324,7 @@ func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 	nodeName := r.PathValue("nodeName")
 	details, _, _, _, err := s.aggregateCluster(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "GET_NODE_FAILED", err.Error(), nil)
+		writeError(w, http.StatusServiceUnavailable, "GET_NODE_FAILED", err.Error(), nil)
 		return
 	}
 	for _, d := range details {
@@ -310,18 +338,31 @@ func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSetNodeGPUConfig(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	dryRun, err := parseDryRunParam(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_QUERY_PARAM", err.Error(), nil)
+		return
+	}
 	nodeName := r.PathValue("nodeName")
-	dryRun := r.URL.Query().Get("dryRun") == "true"
 
 	var req NodeGPUConfigRequest
 	if err := decodeJSONBody(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error(), nil)
 		return
 	}
+	// Codex P2-02: Require exactly one of profileRef or groups (never silently pick one!).
+	if req.ProfileRef != "" && len(req.Groups) > 0 {
+		writeError(w, http.StatusUnprocessableEntity, "AMBIGUOUS_CONFIG", "specify either profileRef or groups, not both", nil)
+		return
+	}
+	if req.ProfileRef == "" && len(req.Groups) == 0 {
+		writeError(w, http.StatusUnprocessableEntity, "EMPTY_GROUPS", "either profileRef or at least one accelerator group is required", nil)
+		return
+	}
 
 	nodes, err := s.cfg.Store.ListNodes(ctx)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "LIST_NODES_FAILED", err.Error(), nil)
+		writeError(w, http.StatusServiceUnavailable, "LIST_NODES_FAILED", err.Error(), nil)
 		return
 	}
 	var targetNode *KubeNodeInfo
@@ -336,17 +377,53 @@ func (s *Server) handleSetNodeGPUConfig(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	pools, err := s.cfg.Store.ListNodePools(ctx)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "LIST_POOLS_FAILED", err.Error(), nil)
+	// Codex P1-17: Resolve actual kubernetes.io/hostname label and verify it selects EXACTLY targetNode!
+	hostnameVal := targetNode.Labels["kubernetes.io/hostname"]
+	if hostnameVal == "" {
+		writeError(w, http.StatusUnprocessableEntity, "MISSING_HOSTNAME_LABEL",
+			fmt.Sprintf("node %q lacks kubernetes.io/hostname label required for per-node binding", nodeName), nil)
 		return
 	}
-	statuses, _ := s.cfg.Store.ListNodeStatuses(ctx)
+	for _, other := range nodes {
+		if other.Name != nodeName && other.Labels["kubernetes.io/hostname"] == hostnameVal {
+			writeError(w, http.StatusConflict, "DUPLICATE_HOSTNAME_LABEL",
+				fmt.Sprintf("multiple nodes share kubernetes.io/hostname=%q; use a unique label selector via MockNodePool instead", hostnameVal), nil)
+			return
+		}
+	}
+
+	pools, err := s.cfg.Store.ListNodePools(ctx)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "LIST_POOLS_FAILED", err.Error(), nil)
+		return
+	}
+	statuses, err := s.cfg.Store.ListNodeStatuses(ctx)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "LIST_STATUSES_FAILED", err.Error(), nil)
+		return
+	}
+
+	poolName := perNodePoolName(nodeName)
+	profileName := perNodeProfileName(nodeName)
+
+	// Codex P0-04: Verify existing per-node pool ownership BEFORE mutation (refuse to hijack unrelated/GitOps CRD!).
+	var existingPool *v1alpha1.MockNodePool
+	if ep, gerr := s.cfg.Store.GetNodePool(ctx, poolName); gerr == nil {
+		if !isOwnedPerNodePool(ep, nodeName) {
+			writeError(w, http.StatusConflict, "OWNERSHIP_CONFLICT",
+				fmt.Sprintf("existing MockNodePool %q is not a console per-node binding for %q", poolName, nodeName), nil)
+			return
+		}
+		existingPool = ep
+	} else if !apierrors.IsNotFound(gerr) {
+		writeError(w, http.StatusServiceUnavailable, "GET_POOL_FAILED", gerr.Error(), nil)
+		return
+	}
 
 	var (
-		profileToUse  *v1alpha1.MockAcceleratorProfile
-		createProfile bool
-		profileName   string
+		profileToUse    *v1alpha1.MockAcceleratorProfile
+		existingProfile *v1alpha1.MockAcceleratorProfile
+		createProfile   bool
 	)
 	if req.ProfileRef != "" {
 		prof, gerr := s.cfg.Store.GetProfile(ctx, req.ProfileRef)
@@ -355,31 +432,46 @@ func (s *Server) handleSetNodeGPUConfig(w http.ResponseWriter, r *http.Request) 
 				writeError(w, http.StatusNotFound, "PROFILE_NOT_FOUND", fmt.Sprintf("profile %q not found", req.ProfileRef), nil)
 				return
 			}
-			writeError(w, http.StatusInternalServerError, "GET_PROFILE_FAILED", gerr.Error(), nil)
+			writeError(w, http.StatusServiceUnavailable, "GET_PROFILE_FAILED", gerr.Error(), nil)
 			return
 		}
 		profileToUse = prof
 		profileName = prof.Metadata.Name
 	} else {
-		if len(req.Groups) == 0 {
-			writeError(w, http.StatusUnprocessableEntity, "EMPTY_GROUPS", "either profileRef or at least one accelerator group is required", nil)
+		if ep, gerr := s.cfg.Store.GetProfile(ctx, profileName); gerr == nil {
+			if !isOwnedPerNodeProfile(ep, nodeName) {
+				writeError(w, http.StatusConflict, "OWNERSHIP_CONFLICT",
+					fmt.Sprintf("existing MockAcceleratorProfile %q is not a console per-node profile for %q", profileName, nodeName), nil)
+				return
+			}
+			existingProfile = ep
+		} else if !apierrors.IsNotFound(gerr) {
+			writeError(w, http.StatusServiceUnavailable, "GET_PROFILE_FAILED", gerr.Error(), nil)
 			return
 		}
+
 		groups := make([]v1alpha1.AcceleratorGroupSpec, 0, len(req.Groups))
-		seenNames := make(map[string]int)
+		baseCounts := make(map[string]int)
+		usedNames := make(map[string]bool)
 		for _, gr := range req.Groups {
 			built, berr := presets.BuildAcceleratorGroup(gr)
 			if berr != nil {
 				writeError(w, http.StatusUnprocessableEntity, "INVALID_PRESET_GROUP", berr.Error(), nil)
 				return
 			}
-			if seenNames[built.Name] > 0 {
-				built.Name = fmt.Sprintf("%s-%d", built.Name, seenNames[built.Name])
+			// Codex P2-02: Increment counter on the original base name to avoid duplicate suffixed names.
+			baseName := built.Name
+			idx := baseCounts[baseName]
+			candidate := baseName
+			for idx > 0 || usedNames[candidate] {
+				idx++
+				candidate = fmt.Sprintf("%s-%d", baseName, idx)
 			}
-			seenNames[built.Name]++
+			baseCounts[baseName] = idx
+			usedNames[candidate] = true
+			built.Name = candidate
 			groups = append(groups, built)
 		}
-		profileName = perNodeProfileName(nodeName)
 		profileToUse = &v1alpha1.MockAcceleratorProfile{
 			APIVersion: v1alpha1.APIVersion,
 			Kind:       v1alpha1.KindAcceleratorProfile,
@@ -388,6 +480,9 @@ func (s *Server) handleSetNodeGPUConfig(w http.ResponseWriter, r *http.Request) 
 				Labels: map[string]string{
 					controller.ManagedByLabelKey:  ConsoleManagedByValue,
 					BindingModeLabelKey:           BindingModePerNode,
+					controller.TargetNodeLabelKey: agent.BoundedLabelValue(nodeName),
+				},
+				Annotations: map[string]string{
 					controller.TargetNodeLabelKey: nodeName,
 				},
 			},
@@ -396,11 +491,13 @@ func (s *Server) handleSetNodeGPUConfig(w http.ResponseWriter, r *http.Request) 
 				AcceleratorGroups: groups,
 			},
 		}
+		if existingProfile != nil {
+			profileToUse.Metadata.ResourceVersion = existingProfile.Metadata.ResourceVersion
+		}
 		profileToUse.ApplyDefaults()
 		createProfile = true
 	}
 
-	poolName := perNodePoolName(nodeName)
 	pool := &v1alpha1.MockNodePool{
 		APIVersion: v1alpha1.APIVersion,
 		Kind:       v1alpha1.KindNodePool,
@@ -409,16 +506,26 @@ func (s *Server) handleSetNodeGPUConfig(w http.ResponseWriter, r *http.Request) 
 			Labels: map[string]string{
 				controller.ManagedByLabelKey:  ConsoleManagedByValue,
 				BindingModeLabelKey:           BindingModePerNode,
+				controller.TargetNodeLabelKey: agent.BoundedLabelValue(nodeName),
+			},
+			Annotations: map[string]string{
 				controller.TargetNodeLabelKey: nodeName,
 			},
 		},
 		Spec: v1alpha1.MockNodePoolSpec{
-			NodeSelector: map[string]string{"kubernetes.io/hostname": nodeName},
+			NodeSelector: map[string]string{"kubernetes.io/hostname": hostnameVal},
 			ProfileRef:   profileName,
 		},
 	}
+	if existingPool != nil {
+		pool.Metadata.ResourceVersion = existingPool.Metadata.ResourceVersion
+	}
 
-	preflight := RunPreflight(profileToUse, pool, pools, nodes, statuses, "")
+	preflight := RunPreflight(profileToUse, pool, pools, nodes, statuses, PreflightOptions{
+		Now:                 time.Now().UTC(),
+		StaleThreshold:      s.cfg.StatusStaleThreshold,
+		RequireOnlineStatus: true,
+	})
 	if dryRun {
 		writeJSON(w, http.StatusOK, preflight)
 		return
@@ -428,38 +535,37 @@ func (s *Server) handleSetNodeGPUConfig(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// Upsert managed per-node Profile first (if inline preset mode).
+	// Upsert managed per-node Profile first (with rollback if subsequent pool create fails; Codex P1-18).
+	createdFreshProfile := false
 	if createProfile {
-		if _, gerr := s.cfg.Store.GetProfile(ctx, profileName); apierrors.IsNotFound(gerr) {
+		if existingProfile == nil {
 			if _, err := s.cfg.Store.CreateProfile(ctx, profileToUse); err != nil {
-				writeError(w, http.StatusInternalServerError, "CREATE_PROFILE_FAILED", err.Error(), nil)
+				writeKubeError(w, "CREATE_PROFILE_FAILED", err)
 				return
 			}
-		} else if gerr == nil {
-			if _, err := s.cfg.Store.UpdateProfile(ctx, profileToUse); err != nil {
-				writeError(w, http.StatusInternalServerError, "UPDATE_PROFILE_FAILED", err.Error(), nil)
-				return
-			}
+			createdFreshProfile = true
 		} else {
-			writeError(w, http.StatusInternalServerError, "GET_PROFILE_FAILED", gerr.Error(), nil)
-			return
+			if _, err := s.cfg.Store.UpdateProfile(ctx, profileToUse); err != nil {
+				writeKubeError(w, "UPDATE_PROFILE_FAILED", err)
+				return
+			}
 		}
 	}
 
 	// Upsert managed per-node MockNodePool.
-	if _, gerr := s.cfg.Store.GetNodePool(ctx, poolName); apierrors.IsNotFound(gerr) {
+	if existingPool == nil {
 		if _, err := s.cfg.Store.CreateNodePool(ctx, pool); err != nil {
-			writeError(w, http.StatusInternalServerError, "CREATE_POOL_FAILED", err.Error(), nil)
-			return
-		}
-	} else if gerr == nil {
-		if _, err := s.cfg.Store.UpdateNodePool(ctx, pool); err != nil {
-			writeError(w, http.StatusInternalServerError, "UPDATE_POOL_FAILED", err.Error(), nil)
+			if createdFreshProfile {
+				_ = s.cfg.Store.DeleteProfile(ctx, profileName, "", "")
+			}
+			writeKubeError(w, "CREATE_POOL_FAILED", err)
 			return
 		}
 	} else {
-		writeError(w, http.StatusInternalServerError, "GET_POOL_FAILED", gerr.Error(), nil)
-		return
+		if _, err := s.cfg.Store.UpdateNodePool(ctx, pool); err != nil {
+			writeKubeError(w, "UPDATE_POOL_FAILED", err)
+			return
+		}
 	}
 
 	s.events.Publish(Event{Type: "node.config.updated", Resource: poolName, NodeName: nodeName})
@@ -473,37 +579,74 @@ func (s *Server) handleSetNodeGPUConfig(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleDeleteNodeGPUConfig(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	dryRun, err := parseDryRunParam(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_QUERY_PARAM", err.Error(), nil)
+		return
+	}
 	nodeName := r.PathValue("nodeName")
-	dryRun := r.URL.Query().Get("dryRun") == "true"
 
 	nodes, err := s.cfg.Store.ListNodes(ctx)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "LIST_NODES_FAILED", err.Error(), nil)
+		writeError(w, http.StatusServiceUnavailable, "LIST_NODES_FAILED", err.Error(), nil)
 		return
 	}
 	pools, err := s.cfg.Store.ListNodePools(ctx)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "LIST_POOLS_FAILED", err.Error(), nil)
+		writeError(w, http.StatusServiceUnavailable, "LIST_POOLS_FAILED", err.Error(), nil)
 		return
 	}
-	statuses, _ := s.cfg.Store.ListNodeStatuses(ctx)
+	statuses, err := s.cfg.Store.ListNodeStatuses(ctx)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "LIST_STATUSES_FAILED", err.Error(), nil)
+		return
+	}
 
-	preflight := RunPreflight(nil, nil, pools, nodes, statuses, nodeName)
+	poolName := perNodePoolName(nodeName)
+	existingPool, gerr := s.cfg.Store.GetNodePool(ctx, poolName)
+	if apierrors.IsNotFound(gerr) {
+		writeError(w, http.StatusNotFound, "POOL_NOT_FOUND", fmt.Sprintf("no console per-node GPU config found for node %q", nodeName), nil)
+		return
+	}
+	if gerr != nil {
+		writeError(w, http.StatusServiceUnavailable, "GET_POOL_FAILED", gerr.Error(), nil)
+		return
+	}
+	// Codex P0-04: Never delete an unmanaged/foreign MockNodePool!
+	if !isOwnedPerNodePool(existingPool, nodeName) {
+		writeError(w, http.StatusConflict, "OWNERSHIP_CONFLICT",
+			fmt.Sprintf("refusing to delete MockNodePool %q not owned as per-node binding for %q", poolName, nodeName), nil)
+		return
+	}
+
+	preflight := RunPreflight(nil, nil, pools, nodes, statuses, PreflightOptions{
+		Now:              time.Now().UTC(),
+		StaleThreshold:   s.cfg.StatusStaleThreshold,
+		RemovingPoolName: poolName,
+		RemovingNodeName: nodeName,
+	})
 	if dryRun {
 		writeJSON(w, http.StatusOK, preflight)
 		return
 	}
 	if !preflight.OK {
-		writeError(w, preflight.StatusCode, "ACTIVE_ALLOCATIONS_BLOCKING", "cannot remove node GPU configuration while active GPU Pods exist", preflight)
+		errCode := "PREFLIGHT_FAILED"
+		for _, c := range preflight.Checks {
+			if !c.Passed && c.Code != "" {
+				errCode = c.Code
+				break
+			}
+		}
+		writeError(w, preflight.StatusCode, errCode, "cannot remove node GPU configuration", preflight)
 		return
 	}
 
-	poolName := perNodePoolName(nodeName)
-	if err := s.cfg.Store.DeleteNodePool(ctx, poolName); err != nil {
-		writeError(w, http.StatusInternalServerError, "DELETE_POOL_FAILED", err.Error(), nil)
+	if err := s.cfg.Store.DeleteNodePool(ctx, poolName, existingPool.Metadata.UID, existingPool.Metadata.ResourceVersion); err != nil {
+		writeKubeError(w, "DELETE_POOL_FAILED", err)
 		return
 	}
-	// Clean up auto-generated per-node profile only if no other pool references it.
+
+	// Clean up auto-generated per-node profile ONLY if owned by console for this node and unreferenced!
 	profName := perNodeProfileName(nodeName)
 	stillReferenced := false
 	for _, p := range pools {
@@ -513,13 +656,19 @@ func (s *Server) handleDeleteNodeGPUConfig(w http.ResponseWriter, r *http.Reques
 		}
 	}
 	if !stillReferenced {
-		_ = s.cfg.Store.DeleteProfile(ctx, profName)
+		if ep, perr := s.cfg.Store.GetProfile(ctx, profName); perr == nil && isOwnedPerNodeProfile(ep, nodeName) {
+			if derr := s.cfg.Store.DeleteProfile(ctx, profName, ep.Metadata.UID, ep.Metadata.ResourceVersion); derr != nil {
+				writeKubeError(w, "DELETE_PROFILE_FAILED", derr)
+				return
+			}
+		}
 	}
 
 	s.events.Publish(Event{Type: "node.config.deleted", Resource: poolName, NodeName: nodeName})
 	writeJSON(w, http.StatusOK, map[string]any{"nodeName": nodeName, "deletedPool": poolName})
 }
 
+// handleDrainNodeMockPods executes live-verified, UID-preconditioned Pod eviction (Codex P0-05, P2-09).
 func (s *Server) handleDrainNodeMockPods(w http.ResponseWriter, r *http.Request) {
 	if !s.cfg.AllowPodDrain {
 		writeError(w, http.StatusForbidden, "DRAIN_DISABLED", "Pod drain is disabled (enable console.allowPodDrain=true)", nil)
@@ -529,38 +678,81 @@ func (s *Server) handleDrainNodeMockPods(w http.ResponseWriter, r *http.Request)
 	nodeName := r.PathValue("nodeName")
 	statuses, err := s.cfg.Store.ListNodeStatuses(ctx)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "LIST_STATUS_FAILED", err.Error(), nil)
+		writeError(w, http.StatusServiceUnavailable, "LIST_STATUS_FAILED", err.Error(), nil)
 		return
 	}
 	st, ok := statuses[nodeName]
-	if !ok {
-		writeError(w, http.StatusNotFound, "NODE_STATUS_NOT_FOUND", fmt.Sprintf("no active agent status for node %q", nodeName), nil)
+	if !ok || !IsStatusFresh(st, time.Now().UTC(), s.cfg.StatusStaleThreshold) {
+		writeError(w, http.StatusConflict, "AGENT_STATUS_STALE", fmt.Sprintf("agent status for node %q is missing or stale; refusing blind eviction", nodeName), nil)
 		return
 	}
+
 	evicted := make([]string, 0)
+	skipped := make([]map[string]string, 0)
+	failed := make([]map[string]string, 0)
 	seen := make(map[string]bool)
+
 	for _, a := range st.Allocations {
-		if a.Namespace == "" || a.PodName == "" {
+		if a.Phase == model.AllocationPhaseReleased || a.Phase == model.AllocationPhaseRevoked || a.Phase == model.AllocationPhaseFailed {
 			continue
 		}
-		key := a.Namespace + "/" + a.PodName
+		// Codex P0-05: Never blindly evict DRA synthetic ResourceClaim entries or unresolved identities!
+		if a.Source == model.AllocationSourceDRA || a.Namespace == "" || a.PodName == "" || a.PodUID == "" {
+			skipped = append(skipped, map[string]string{
+				"target": fmt.Sprintf("%s/%s", a.Namespace, a.PodName),
+				"reason": "unresolved or DRA claim allocation cannot be evicted directly by claim name",
+			})
+			continue
+		}
+		key := a.Namespace + "/" + a.PodName + "@" + a.PodUID
 		if seen[key] {
 			continue
 		}
 		seen[key] = true
-		if err := s.cfg.Store.EvictPod(ctx, a.Namespace, a.PodName); err != nil && !apierrors.IsNotFound(err) {
-			writeError(w, http.StatusInternalServerError, "EVICT_POD_FAILED", fmt.Sprintf("evict %s: %v", key, err), nil)
-			return
+
+		// Verify live Pod UID and spec.nodeName BEFORE evicting!
+		livePod, gerr := s.cfg.Store.GetPod(ctx, a.Namespace, a.PodName)
+		if apierrors.IsNotFound(gerr) {
+			skipped = append(skipped, map[string]string{"target": a.Namespace + "/" + a.PodName, "reason": "pod already gone"})
+			continue
 		}
-		evicted = append(evicted, key)
+		if gerr != nil {
+			failed = append(failed, map[string]string{"target": a.Namespace + "/" + a.PodName, "error": gerr.Error()})
+			continue
+		}
+		if livePod.UID != a.PodUID || livePod.NodeName != nodeName {
+			skipped = append(skipped, map[string]string{
+				"target": a.Namespace + "/" + a.PodName,
+				"reason": fmt.Sprintf("live pod mismatch (uid=%s node=%s vs expected uid=%s node=%s)", livePod.UID, livePod.NodeName, a.PodUID, nodeName),
+			})
+			continue
+		}
+
+		if eerr := s.cfg.Store.EvictPod(ctx, a.Namespace, a.PodName, livePod.UID); eerr != nil && !apierrors.IsNotFound(eerr) {
+			failed = append(failed, map[string]string{"target": a.Namespace + "/" + a.PodName, "error": eerr.Error()})
+			continue
+		}
+		evicted = append(evicted, a.Namespace+"/"+a.PodName)
 	}
+
 	s.events.Publish(Event{Type: "node.drained", NodeName: nodeName})
-	writeJSON(w, http.StatusOK, map[string]any{"nodeName": nodeName, "evictedPods": evicted})
+	respPayload := map[string]any{
+		"nodeName":    nodeName,
+		"evictedPods": evicted,
+		"skippedPods": skipped,
+		"failedPods":  failed,
+	}
+	if len(failed) > 0 {
+		writeError(w, http.StatusConflict, "PARTIAL_DRAIN_FAILURE", "some pod evictions failed or were rejected by PDB", respPayload)
+		return
+	}
+	writeJSON(w, http.StatusOK, respPayload)
 }
 
-// --- Overrides ---
+// --- Overrides (Codex P1-25) ---
 
 func (s *Server) handleUpsertOverride(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	nodeName := r.PathValue("nodeName")
 	deviceUID := r.PathValue("deviceUID")
 	var req OverrideRequest
@@ -572,9 +764,55 @@ func (s *Server) handleUpsertOverride(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnprocessableEntity, "EMPTY_OVERRIDE", "at least one override metric must be specified", nil)
 		return
 	}
+	if req.TemperatureMilliC != nil && (*req.TemperatureMilliC < 0 || *req.TemperatureMilliC > maxOverrideTempMC) {
+		writeError(w, http.StatusUnprocessableEntity, "INVALID_OVERRIDE", fmt.Sprintf("temperatureMilliC must be in [0, %d]", maxOverrideTempMC), nil)
+		return
+	}
+	if req.PowerUsageMilliWatts != nil && (*req.PowerUsageMilliWatts < 0 || *req.PowerUsageMilliWatts > maxOverridePowerMW) {
+		writeError(w, http.StatusUnprocessableEntity, "INVALID_OVERRIDE", fmt.Sprintf("powerUsageMilliWatts must be in [0, %d]", maxOverridePowerMW), nil)
+		return
+	}
+	if req.ComputeUtilBP != nil && (*req.ComputeUtilBP < 0 || *req.ComputeUtilBP > model.ComputeBasisPointsFull) {
+		writeError(w, http.StatusUnprocessableEntity, "INVALID_OVERRIDE", "computeUtilBP must be in [0, 10000]", nil)
+		return
+	}
+	if req.TTLSeconds < 0 || req.TTLSeconds > maxOverrideTTLSec {
+		writeError(w, http.StatusUnprocessableEntity, "INVALID_OVERRIDE", fmt.Sprintf("ttlSeconds must be in [0, %d]", maxOverrideTTLSec), nil)
+		return
+	}
+
+	// Verify target deviceUID exists on the live node status (Codex P1-25)!
+	statuses, err := s.cfg.Store.ListNodeStatuses(ctx)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "LIST_STATUS_FAILED", err.Error(), nil)
+		return
+	}
+	st, ok := statuses[nodeName]
+	if !ok || !IsStatusFresh(st, time.Now().UTC(), s.cfg.StatusStaleThreshold) {
+		writeError(w, http.StatusConflict, "AGENT_OFFLINE", fmt.Sprintf("node %q agent is offline or stale", nodeName), nil)
+		return
+	}
+	deviceFound := false
+	for _, d := range st.Devices {
+		if d.UID == deviceUID {
+			deviceFound = true
+			if req.MemoryUsedBytes != nil && d.PhysicalMemoryBytes > 0 && *req.MemoryUsedBytes > d.PhysicalMemoryBytes {
+				writeError(w, http.StatusUnprocessableEntity, "INVALID_OVERRIDE",
+					fmt.Sprintf("memoryUsedBytes %d exceeds device physical memory %d", *req.MemoryUsedBytes, d.PhysicalMemoryBytes), nil)
+				return
+			}
+			break
+		}
+	}
+	if !deviceFound {
+		writeError(w, http.StatusNotFound, "DEVICE_NOT_FOUND", fmt.Sprintf("device %q not found on node %q", deviceUID, nodeName), nil)
+		return
+	}
+
 	now := time.Now().UTC()
 	ov := state.DeviceTelemetryOverride{
 		OperationID:          fmt.Sprintf("console-%d", now.UnixNano()),
+		Source:               "console",
 		DeviceUID:            deviceUID,
 		TemperatureMilliC:    req.TemperatureMilliC,
 		PowerUsageMilliWatts: req.PowerUsageMilliWatts,
@@ -584,8 +822,8 @@ func (s *Server) handleUpsertOverride(w http.ResponseWriter, r *http.Request) {
 	if req.TTLSeconds > 0 {
 		ov.ExpiresAt = now.Add(time.Duration(req.TTLSeconds) * time.Second)
 	}
-	if err := s.cfg.Store.UpsertDeviceOverride(r.Context(), nodeName, ov); err != nil {
-		writeError(w, http.StatusInternalServerError, "UPSERT_OVERRIDE_FAILED", err.Error(), nil)
+	if err := s.cfg.Store.UpsertDeviceOverride(ctx, nodeName, ov); err != nil {
+		writeKubeError(w, "UPSERT_OVERRIDE_FAILED", err)
 		return
 	}
 	s.events.Publish(Event{Type: "override.changed", Resource: deviceUID, NodeName: nodeName})
@@ -596,7 +834,7 @@ func (s *Server) handleDeleteOverride(w http.ResponseWriter, r *http.Request) {
 	nodeName := r.PathValue("nodeName")
 	deviceUID := r.PathValue("deviceUID")
 	if err := s.cfg.Store.DeleteDeviceOverride(r.Context(), nodeName, deviceUID); err != nil {
-		writeError(w, http.StatusInternalServerError, "DELETE_OVERRIDE_FAILED", err.Error(), nil)
+		writeKubeError(w, "DELETE_OVERRIDE_FAILED", err)
 		return
 	}
 	s.events.Publish(Event{Type: "override.changed", Resource: deviceUID, NodeName: nodeName})
@@ -612,7 +850,7 @@ func (s *Server) handleListPresets(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) handleListProfiles(w http.ResponseWriter, r *http.Request) {
 	list, err := s.cfg.Store.ListProfiles(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "LIST_PROFILES_FAILED", err.Error(), nil)
+		writeError(w, http.StatusServiceUnavailable, "LIST_PROFILES_FAILED", err.Error(), nil)
 		return
 	}
 	writeJSON(w, http.StatusOK, list)
@@ -621,17 +859,18 @@ func (s *Server) handleListProfiles(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleGetProfile(w http.ResponseWriter, r *http.Request) {
 	p, err := s.cfg.Store.GetProfile(r.Context(), r.PathValue("name"))
 	if err != nil {
-		if apierrors.IsNotFound(err) {
-			writeError(w, http.StatusNotFound, "PROFILE_NOT_FOUND", err.Error(), nil)
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "GET_PROFILE_FAILED", err.Error(), nil)
+		writeKubeError(w, "GET_PROFILE_FAILED", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, p)
 }
 
 func (s *Server) handleCreateProfile(w http.ResponseWriter, r *http.Request) {
+	dryRun, err := parseDryRunParam(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_QUERY_PARAM", err.Error(), nil)
+		return
+	}
 	var prof v1alpha1.MockAcceleratorProfile
 	if err := decodeJSONBody(w, r, &prof); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error(), nil)
@@ -653,6 +892,10 @@ func (s *Server) handleCreateProfile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnprocessableEntity, "BUDGET_EXCEEDED", berr.Error(), nil)
 		return
 	}
+	if dryRun {
+		writeJSON(w, http.StatusOK, map[string]any{"valid": true, "profile": prof})
+		return
+	}
 	if prof.Metadata.Labels == nil {
 		prof.Metadata.Labels = map[string]string{}
 	}
@@ -661,11 +904,7 @@ func (s *Server) handleCreateProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	created, err := s.cfg.Store.CreateProfile(r.Context(), &prof)
 	if err != nil {
-		if apierrors.IsAlreadyExists(err) {
-			writeError(w, http.StatusConflict, "ALREADY_EXISTS", err.Error(), nil)
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "CREATE_PROFILE_FAILED", err.Error(), nil)
+		writeKubeError(w, "CREATE_PROFILE_FAILED", err)
 		return
 	}
 	s.events.Publish(Event{Type: "profile.changed", Resource: created.Metadata.Name})
@@ -673,7 +912,27 @@ func (s *Server) handleCreateProfile(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	dryRun, err := parseDryRunParam(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_QUERY_PARAM", err.Error(), nil)
+		return
+	}
+	adopt := r.URL.Query().Get("adopt") == "true"
 	name := r.PathValue("name")
+
+	existing, err := s.cfg.Store.GetProfile(ctx, name)
+	if err != nil {
+		writeKubeError(w, "GET_PROFILE_FAILED", err)
+		return
+	}
+	// Codex P1-20: Protect externally managed CRDs unless explicit ?adopt=true takeover!
+	if !isConsoleManaged(existing.Metadata.Labels) && !adopt {
+		writeError(w, http.StatusConflict, "EXTERNAL_RESOURCE_PROTECTED",
+			fmt.Sprintf("MockAcceleratorProfile %q is externally managed; pass ?adopt=true to take over", name), nil)
+		return
+	}
+
 	var prof v1alpha1.MockAcceleratorProfile
 	if err := decodeJSONBody(w, r, &prof); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error(), nil)
@@ -687,22 +946,59 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 		prof.Kind = v1alpha1.KindAcceleratorProfile
 	}
 	prof.ApplyDefaults()
-	if err := prof.Validate(); err != nil {
-		writeError(w, http.StatusUnprocessableEntity, "INVALID_PROFILE", err.Error(), nil)
-		return
-	}
-	nodeProf := &v1alpha1.MockNodeProfile{APIVersion: v1alpha1.APIVersion, Kind: v1alpha1.KindProfile, Metadata: prof.Metadata, Spec: prof.Spec}
-	if _, _, berr := EstimateProfileWorstCaseProtoBytes(nodeProf); berr != nil {
-		writeError(w, http.StatusUnprocessableEntity, "BUDGET_EXCEEDED", berr.Error(), nil)
-		return
-	}
-	updated, err := s.cfg.Store.UpdateProfile(r.Context(), &prof)
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			writeError(w, http.StatusNotFound, "PROFILE_NOT_FOUND", err.Error(), nil)
-			return
+	if adopt {
+		if prof.Metadata.Labels == nil {
+			prof.Metadata.Labels = map[string]string{}
 		}
-		writeError(w, http.StatusInternalServerError, "UPDATE_PROFILE_FAILED", err.Error(), nil)
+		prof.Metadata.Labels[controller.ManagedByLabelKey] = ConsoleManagedByValue
+	}
+
+	// Codex P1-16: Run full preflight across ALL nodes matched by pools referencing this shared profile!
+	nodes, err := s.cfg.Store.ListNodes(ctx)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "LIST_NODES_FAILED", err.Error(), nil)
+		return
+	}
+	pools, err := s.cfg.Store.ListNodePools(ctx)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "LIST_POOLS_FAILED", err.Error(), nil)
+		return
+	}
+	statuses, err := s.cfg.Store.ListNodeStatuses(ctx)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "LIST_STATUSES_FAILED", err.Error(), nil)
+		return
+	}
+	var affectedNodes []string
+	for _, p := range pools {
+		if p.Spec.Paused || p.Spec.ProfileRef != name {
+			continue
+		}
+		for _, n := range nodes {
+			if p.MatchesNode(n.Labels) {
+				affectedNodes = append(affectedNodes, n.Name)
+			}
+		}
+	}
+	preflight := RunPreflight(&prof, nil, pools, nodes, statuses, PreflightOptions{
+		Now:                     time.Now().UTC(),
+		StaleThreshold:          s.cfg.StatusStaleThreshold,
+		AdditionalAffectedNodes: affectedNodes,
+		CheckCapabilitiesOnAll:  true,
+		RequireOnlineStatus:     len(affectedNodes) > 0,
+	})
+	if dryRun {
+		writeJSON(w, http.StatusOK, preflight)
+		return
+	}
+	if !preflight.OK {
+		writeError(w, preflight.StatusCode, "PREFLIGHT_FAILED", "profile update failed preflight checks", preflight)
+		return
+	}
+
+	updated, err := s.cfg.Store.UpdateProfile(ctx, &prof)
+	if err != nil {
+		writeKubeError(w, "UPDATE_PROFILE_FAILED", err)
 		return
 	}
 	s.events.Publish(Event{Type: "profile.changed", Resource: updated.Metadata.Name})
@@ -711,10 +1007,22 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteProfile(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	adopt := r.URL.Query().Get("adopt") == "true"
 	name := r.PathValue("name")
+
+	existing, err := s.cfg.Store.GetProfile(ctx, name)
+	if err != nil {
+		writeKubeError(w, "GET_PROFILE_FAILED", err)
+		return
+	}
+	if !isConsoleManaged(existing.Metadata.Labels) && !adopt {
+		writeError(w, http.StatusConflict, "EXTERNAL_RESOURCE_PROTECTED",
+			fmt.Sprintf("MockAcceleratorProfile %q is externally managed; pass ?adopt=true to delete", name), nil)
+		return
+	}
 	pools, err := s.cfg.Store.ListNodePools(ctx)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "LIST_POOLS_FAILED", err.Error(), nil)
+		writeError(w, http.StatusServiceUnavailable, "LIST_POOLS_FAILED", err.Error(), nil)
 		return
 	}
 	var refs []string
@@ -729,8 +1037,8 @@ func (s *Server) handleDeleteProfile(w http.ResponseWriter, r *http.Request) {
 			map[string]any{"referencingPools": refs})
 		return
 	}
-	if err := s.cfg.Store.DeleteProfile(ctx, name); err != nil {
-		writeError(w, http.StatusInternalServerError, "DELETE_PROFILE_FAILED", err.Error(), nil)
+	if err := s.cfg.Store.DeleteProfile(ctx, name, existing.Metadata.UID, existing.Metadata.ResourceVersion); err != nil {
+		writeKubeError(w, "DELETE_PROFILE_FAILED", err)
 		return
 	}
 	s.events.Publish(Event{Type: "profile.changed", Resource: name})
@@ -746,10 +1054,8 @@ func (s *Server) handleValidateProfile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error(), nil)
 		return
 	}
-	var (
-		prof *v1alpha1.MockAcceleratorProfile
-		errs []string
-	)
+	errs := make([]string, 0) // Always serialize as [] instead of null (Codex P2-11)
+	var prof *v1alpha1.MockAcceleratorProfile
 	if req.YAML != "" {
 		p, err := v1alpha1.ParseAcceleratorProfile([]byte(req.YAML))
 		if err != nil {
@@ -796,7 +1102,7 @@ func (s *Server) handleValidateProfile(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListNodePools(w http.ResponseWriter, r *http.Request) {
 	list, err := s.cfg.Store.ListNodePools(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "LIST_POOLS_FAILED", err.Error(), nil)
+		writeError(w, http.StatusServiceUnavailable, "LIST_POOLS_FAILED", err.Error(), nil)
 		return
 	}
 	writeJSON(w, http.StatusOK, list)
@@ -805,11 +1111,7 @@ func (s *Server) handleListNodePools(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleGetNodePool(w http.ResponseWriter, r *http.Request) {
 	p, err := s.cfg.Store.GetNodePool(r.Context(), r.PathValue("name"))
 	if err != nil {
-		if apierrors.IsNotFound(err) {
-			writeError(w, http.StatusNotFound, "POOL_NOT_FOUND", err.Error(), nil)
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "GET_POOL_FAILED", err.Error(), nil)
+		writeKubeError(w, "GET_POOL_FAILED", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, p)
@@ -817,6 +1119,11 @@ func (s *Server) handleGetNodePool(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCreateNodePool(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	dryRun, err := parseDryRunParam(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_QUERY_PARAM", err.Error(), nil)
+		return
+	}
 	var pool v1alpha1.MockNodePool
 	if err := decodeJSONBody(w, r, &pool); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error(), nil)
@@ -839,22 +1146,34 @@ func (s *Server) handleCreateNodePool(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusUnprocessableEntity, "PROFILE_NOT_FOUND", fmt.Sprintf("referenced profile %q does not exist", pool.Spec.ProfileRef), nil)
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "GET_PROFILE_FAILED", err.Error(), nil)
+		writeError(w, http.StatusServiceUnavailable, "GET_PROFILE_FAILED", err.Error(), nil)
 		return
 	}
 	nodes, err := s.cfg.Store.ListNodes(ctx)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "LIST_NODES_FAILED", err.Error(), nil)
+		writeError(w, http.StatusServiceUnavailable, "LIST_NODES_FAILED", err.Error(), nil)
 		return
 	}
 	pools, err := s.cfg.Store.ListNodePools(ctx)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "LIST_POOLS_FAILED", err.Error(), nil)
+		writeError(w, http.StatusServiceUnavailable, "LIST_POOLS_FAILED", err.Error(), nil)
 		return
 	}
-	statuses, _ := s.cfg.Store.ListNodeStatuses(ctx)
+	statuses, err := s.cfg.Store.ListNodeStatuses(ctx)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "LIST_STATUSES_FAILED", err.Error(), nil)
+		return
+	}
 
-	preflight := RunPreflight(prof, &pool, pools, nodes, statuses, "")
+	preflight := RunPreflight(prof, &pool, pools, nodes, statuses, PreflightOptions{
+		Now:                 time.Now().UTC(),
+		StaleThreshold:      s.cfg.StatusStaleThreshold,
+		RequireOnlineStatus: true,
+	})
+	if dryRun {
+		writeJSON(w, http.StatusOK, preflight)
+		return
+	}
 	if !preflight.OK {
 		writeError(w, preflight.StatusCode, "PREFLIGHT_FAILED", "node pool failed preflight checks", preflight)
 		return
@@ -868,11 +1187,7 @@ func (s *Server) handleCreateNodePool(w http.ResponseWriter, r *http.Request) {
 	}
 	created, err := s.cfg.Store.CreateNodePool(ctx, &pool)
 	if err != nil {
-		if apierrors.IsAlreadyExists(err) {
-			writeError(w, http.StatusConflict, "ALREADY_EXISTS", err.Error(), nil)
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "CREATE_POOL_FAILED", err.Error(), nil)
+		writeKubeError(w, "CREATE_POOL_FAILED", err)
 		return
 	}
 	s.events.Publish(Event{Type: "pool.changed", Resource: created.Metadata.Name})
@@ -881,7 +1196,25 @@ func (s *Server) handleCreateNodePool(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUpdateNodePool(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	dryRun, err := parseDryRunParam(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_QUERY_PARAM", err.Error(), nil)
+		return
+	}
+	adopt := r.URL.Query().Get("adopt") == "true"
 	name := r.PathValue("name")
+
+	existing, err := s.cfg.Store.GetNodePool(ctx, name)
+	if err != nil {
+		writeKubeError(w, "GET_POOL_FAILED", err)
+		return
+	}
+	if !isConsoleManaged(existing.Metadata.Labels) && !adopt {
+		writeError(w, http.StatusConflict, "EXTERNAL_RESOURCE_PROTECTED",
+			fmt.Sprintf("MockNodePool %q is externally managed; pass ?adopt=true to take over", name), nil)
+		return
+	}
+
 	var pool v1alpha1.MockNodePool
 	if err := decodeJSONBody(w, r, &pool); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error(), nil)
@@ -893,6 +1226,12 @@ func (s *Server) handleUpdateNodePool(w http.ResponseWriter, r *http.Request) {
 	}
 	if pool.Kind == "" {
 		pool.Kind = v1alpha1.KindNodePool
+	}
+	if adopt {
+		if pool.Metadata.Labels == nil {
+			pool.Metadata.Labels = map[string]string{}
+		}
+		pool.Metadata.Labels[controller.ManagedByLabelKey] = ConsoleManagedByValue
 	}
 	if err := pool.Validate(); err != nil {
 		writeError(w, http.StatusUnprocessableEntity, "INVALID_POOL", err.Error(), nil)
@@ -906,26 +1245,53 @@ func (s *Server) handleUpdateNodePool(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusUnprocessableEntity, "PROFILE_NOT_FOUND", fmt.Sprintf("referenced profile %q does not exist", pool.Spec.ProfileRef), nil)
 				return
 			}
-			writeError(w, http.StatusInternalServerError, "GET_PROFILE_FAILED", err.Error(), nil)
+			writeError(w, http.StatusServiceUnavailable, "GET_PROFILE_FAILED", err.Error(), nil)
 			return
 		}
-		nodes, _ := s.cfg.Store.ListNodes(ctx)
-		pools, _ := s.cfg.Store.ListNodePools(ctx)
-		statuses, _ := s.cfg.Store.ListNodeStatuses(ctx)
-		preflight := RunPreflight(prof, &pool, pools, nodes, statuses, "")
+		nodes, err := s.cfg.Store.ListNodes(ctx)
+		if err != nil {
+			writeError(w, http.StatusServiceUnavailable, "LIST_NODES_FAILED", err.Error(), nil)
+			return
+		}
+		pools, err := s.cfg.Store.ListNodePools(ctx)
+		if err != nil {
+			writeError(w, http.StatusServiceUnavailable, "LIST_POOLS_FAILED", err.Error(), nil)
+			return
+		}
+		statuses, err := s.cfg.Store.ListNodeStatuses(ctx)
+		if err != nil {
+			writeError(w, http.StatusServiceUnavailable, "LIST_STATUSES_FAILED", err.Error(), nil)
+			return
+		}
+		// Codex P1-16: Include previously matched nodes (shrunk selector) in affected set so active GPU Pods cannot be orphaned!
+		var oldMatched []string
+		for _, n := range nodes {
+			if existing.MatchesNode(n.Labels) {
+				oldMatched = append(oldMatched, n.Name)
+			}
+		}
+		preflight := RunPreflight(prof, &pool, pools, nodes, statuses, PreflightOptions{
+			Now:                     time.Now().UTC(),
+			StaleThreshold:          s.cfg.StatusStaleThreshold,
+			AdditionalAffectedNodes: oldMatched,
+			RequireOnlineStatus:     true,
+		})
+		if dryRun {
+			writeJSON(w, http.StatusOK, preflight)
+			return
+		}
 		if !preflight.OK {
 			writeError(w, preflight.StatusCode, "PREFLIGHT_FAILED", "node pool update failed preflight checks", preflight)
 			return
 		}
+	} else if dryRun {
+		writeJSON(w, http.StatusOK, PreflightResult{OK: true, StatusCode: 200})
+		return
 	}
 
 	updated, err := s.cfg.Store.UpdateNodePool(ctx, &pool)
 	if err != nil {
-		if apierrors.IsNotFound(err) {
-			writeError(w, http.StatusNotFound, "POOL_NOT_FOUND", err.Error(), nil)
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "UPDATE_POOL_FAILED", err.Error(), nil)
+		writeKubeError(w, "UPDATE_POOL_FAILED", err)
 		return
 	}
 	s.events.Publish(Event{Type: "pool.changed", Resource: updated.Metadata.Name})
@@ -934,9 +1300,64 @@ func (s *Server) handleUpdateNodePool(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteNodePool(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	dryRun, err := parseDryRunParam(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_QUERY_PARAM", err.Error(), nil)
+		return
+	}
+	adopt := r.URL.Query().Get("adopt") == "true"
 	name := r.PathValue("name")
-	if err := s.cfg.Store.DeleteNodePool(ctx, name); err != nil {
-		writeError(w, http.StatusInternalServerError, "DELETE_POOL_FAILED", err.Error(), nil)
+
+	existing, err := s.cfg.Store.GetNodePool(ctx, name)
+	if err != nil {
+		writeKubeError(w, "GET_POOL_FAILED", err)
+		return
+	}
+	if !isConsoleManaged(existing.Metadata.Labels) && !adopt {
+		writeError(w, http.StatusConflict, "EXTERNAL_RESOURCE_PROTECTED",
+			fmt.Sprintf("MockNodePool %q is externally managed; pass ?adopt=true to delete", name), nil)
+		return
+	}
+
+	// Codex P1-16: Check active GPU Pods on ALL nodes matched by the pool being deleted!
+	nodes, err := s.cfg.Store.ListNodes(ctx)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "LIST_NODES_FAILED", err.Error(), nil)
+		return
+	}
+	pools, err := s.cfg.Store.ListNodePools(ctx)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "LIST_POOLS_FAILED", err.Error(), nil)
+		return
+	}
+	statuses, err := s.cfg.Store.ListNodeStatuses(ctx)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "LIST_STATUSES_FAILED", err.Error(), nil)
+		return
+	}
+	var oldMatched []string
+	for _, n := range nodes {
+		if existing.MatchesNode(n.Labels) {
+			oldMatched = append(oldMatched, n.Name)
+		}
+	}
+	preflight := RunPreflight(nil, nil, pools, nodes, statuses, PreflightOptions{
+		Now:                     time.Now().UTC(),
+		StaleThreshold:          s.cfg.StatusStaleThreshold,
+		RemovingPoolName:        name,
+		AdditionalAffectedNodes: oldMatched,
+	})
+	if dryRun {
+		writeJSON(w, http.StatusOK, preflight)
+		return
+	}
+	if !preflight.OK {
+		writeError(w, preflight.StatusCode, "ACTIVE_ALLOCATIONS_BLOCKING", "cannot delete MockNodePool while matched nodes have active GPU Pods", preflight)
+		return
+	}
+
+	if err := s.cfg.Store.DeleteNodePool(ctx, name, existing.Metadata.UID, existing.Metadata.ResourceVersion); err != nil {
+		writeKubeError(w, "DELETE_POOL_FAILED", err)
 		return
 	}
 	s.events.Publish(Event{Type: "pool.changed", Resource: name})
@@ -959,14 +1380,48 @@ func (s *Server) handlePreviewNodePool(w http.ResponseWriter, r *http.Request) {
 	if pool.Metadata.Name == "" {
 		pool.Metadata.Name = "preview-pool"
 	}
-	var prof *v1alpha1.MockAcceleratorProfile
-	if pool.Spec.ProfileRef != "" {
-		prof, _ = s.cfg.Store.GetProfile(ctx, pool.Spec.ProfileRef)
+	if pool.Spec.ProfileRef == "" {
+		writeError(w, http.StatusUnprocessableEntity, "PROFILE_REF_REQUIRED", "spec.profileRef is required", nil)
+		return
 	}
-	nodes, _ := s.cfg.Store.ListNodes(ctx)
-	pools, _ := s.cfg.Store.ListNodePools(ctx)
-	statuses, _ := s.cfg.Store.ListNodeStatuses(ctx)
-	writeJSON(w, http.StatusOK, RunPreflight(prof, &pool, pools, nodes, statuses, ""))
+	prof, err := s.cfg.Store.GetProfile(ctx, pool.Spec.ProfileRef)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			writeJSON(w, http.StatusOK, PreflightResult{
+				OK:         false,
+				StatusCode: 422,
+				Checks: []PreflightCheck{{
+					Name:    "profile_ref",
+					Passed:  false,
+					Code:    "PROFILE_NOT_FOUND",
+					Message: fmt.Sprintf("referenced profile %q does not exist", pool.Spec.ProfileRef),
+				}},
+			})
+			return
+		}
+		writeError(w, http.StatusServiceUnavailable, "GET_PROFILE_FAILED", err.Error(), nil)
+		return
+	}
+	nodes, err := s.cfg.Store.ListNodes(ctx)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "LIST_NODES_FAILED", err.Error(), nil)
+		return
+	}
+	pools, err := s.cfg.Store.ListNodePools(ctx)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "LIST_POOLS_FAILED", err.Error(), nil)
+		return
+	}
+	statuses, err := s.cfg.Store.ListNodeStatuses(ctx)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "LIST_STATUSES_FAILED", err.Error(), nil)
+		return
+	}
+	writeJSON(w, http.StatusOK, RunPreflight(prof, &pool, pools, nodes, statuses, PreflightOptions{
+		Now:                 time.Now().UTC(),
+		StaleThreshold:      s.cfg.StatusStaleThreshold,
+		RequireOnlineStatus: true,
+	}))
 }
 
 // --- FaultPolicies ---
@@ -974,7 +1429,7 @@ func (s *Server) handlePreviewNodePool(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListFaultPolicies(w http.ResponseWriter, r *http.Request) {
 	list, err := s.cfg.Store.ListFaultPolicies(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "LIST_FAULTS_FAILED", err.Error(), nil)
+		writeError(w, http.StatusServiceUnavailable, "LIST_FAULTS_FAILED", err.Error(), nil)
 		return
 	}
 	writeJSON(w, http.StatusOK, list)
@@ -983,11 +1438,7 @@ func (s *Server) handleListFaultPolicies(w http.ResponseWriter, r *http.Request)
 func (s *Server) handleGetFaultPolicy(w http.ResponseWriter, r *http.Request) {
 	p, err := s.cfg.Store.GetFaultPolicy(r.Context(), r.PathValue("name"))
 	if err != nil {
-		if apierrors.IsNotFound(err) {
-			writeError(w, http.StatusNotFound, "FAULT_POLICY_NOT_FOUND", err.Error(), nil)
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "GET_FAULT_FAILED", err.Error(), nil)
+		writeKubeError(w, "GET_FAULT_FAILED", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, p)
@@ -1018,11 +1469,7 @@ func (s *Server) handleCreateFaultPolicy(w http.ResponseWriter, r *http.Request)
 	}
 	created, err := s.cfg.Store.CreateFaultPolicy(r.Context(), &pol)
 	if err != nil {
-		if apierrors.IsAlreadyExists(err) {
-			writeError(w, http.StatusConflict, "ALREADY_EXISTS", err.Error(), nil)
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "CREATE_FAULT_FAILED", err.Error(), nil)
+		writeKubeError(w, "CREATE_FAULT_FAILED", err)
 		return
 	}
 	s.events.Publish(Event{Type: "fault.changed", Resource: created.Metadata.Name})
@@ -1030,7 +1477,21 @@ func (s *Server) handleCreateFaultPolicy(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleUpdateFaultPolicy(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	adopt := r.URL.Query().Get("adopt") == "true"
 	name := r.PathValue("name")
+
+	existing, err := s.cfg.Store.GetFaultPolicy(ctx, name)
+	if err != nil {
+		writeKubeError(w, "GET_FAULT_FAILED", err)
+		return
+	}
+	if !isConsoleManaged(existing.Metadata.Labels) && !adopt {
+		writeError(w, http.StatusConflict, "EXTERNAL_RESOURCE_PROTECTED",
+			fmt.Sprintf("MockFaultPolicy %q is externally managed; pass ?adopt=true to take over", name), nil)
+		return
+	}
+
 	var pol v1alpha1.MockFaultPolicy
 	if err := decodeJSONBody(w, r, &pol); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error(), nil)
@@ -1043,18 +1504,20 @@ func (s *Server) handleUpdateFaultPolicy(w http.ResponseWriter, r *http.Request)
 	if pol.Kind == "" {
 		pol.Kind = v1alpha1.KindFaultPolicy
 	}
+	if adopt {
+		if pol.Metadata.Labels == nil {
+			pol.Metadata.Labels = map[string]string{}
+		}
+		pol.Metadata.Labels[controller.ManagedByLabelKey] = ConsoleManagedByValue
+	}
 	pol.ApplyDefaults()
 	if err := pol.Validate(); err != nil {
 		writeError(w, http.StatusUnprocessableEntity, "INVALID_FAULT_POLICY", err.Error(), nil)
 		return
 	}
-	updated, err := s.cfg.Store.UpdateFaultPolicy(r.Context(), &pol)
+	updated, err := s.cfg.Store.UpdateFaultPolicy(ctx, &pol)
 	if err != nil {
-		if apierrors.IsNotFound(err) {
-			writeError(w, http.StatusNotFound, "FAULT_POLICY_NOT_FOUND", err.Error(), nil)
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "UPDATE_FAULT_FAILED", err.Error(), nil)
+		writeKubeError(w, "UPDATE_FAULT_FAILED", err)
 		return
 	}
 	s.events.Publish(Event{Type: "fault.changed", Resource: updated.Metadata.Name})
@@ -1062,29 +1525,61 @@ func (s *Server) handleUpdateFaultPolicy(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleDeleteFaultPolicy(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	adopt := r.URL.Query().Get("adopt") == "true"
 	name := r.PathValue("name")
-	if err := s.cfg.Store.DeleteFaultPolicy(r.Context(), name); err != nil {
-		writeError(w, http.StatusInternalServerError, "DELETE_FAULT_FAILED", err.Error(), nil)
+
+	existing, err := s.cfg.Store.GetFaultPolicy(ctx, name)
+	if err != nil {
+		writeKubeError(w, "GET_FAULT_FAILED", err)
+		return
+	}
+	if !isConsoleManaged(existing.Metadata.Labels) && !adopt {
+		writeError(w, http.StatusConflict, "EXTERNAL_RESOURCE_PROTECTED",
+			fmt.Sprintf("MockFaultPolicy %q is externally managed; pass ?adopt=true to delete", name), nil)
+		return
+	}
+	if err := s.cfg.Store.DeleteFaultPolicy(ctx, name, existing.Metadata.UID, existing.Metadata.ResourceVersion); err != nil {
+		writeKubeError(w, "DELETE_FAULT_FAILED", err)
 		return
 	}
 	s.events.Publish(Event{Type: "fault.changed", Resource: name})
 	writeJSON(w, http.StatusOK, map[string]any{"name": name, "deleted": true})
 }
 
-// --- Aggregation Helpers ---
+// --- Aggregation & Naming Helpers ---
 
 func (s *Server) aggregateCluster(ctx context.Context) ([]NodeDetail, []*v1alpha1.MockAcceleratorProfile, []*v1alpha1.MockNodePool, []*v1alpha1.MockFaultPolicy, error) {
 	nodes, err := s.cfg.Store.ListNodes(ctx)
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
-	statuses, _ := s.cfg.Store.ListNodeStatuses(ctx)
-	overrides, _ := s.cfg.Store.ListNodeOverrides(ctx)
-	faultAcks, _ := s.cfg.Store.ListFaultAcks(ctx)
-	profiles, _ := s.cfg.Store.ListProfiles(ctx)
-	pools, _ := s.cfg.Store.ListNodePools(ctx)
-	faults, _ := s.cfg.Store.ListFaultPolicies(ctx)
+	statuses, err := s.cfg.Store.ListNodeStatuses(ctx)
+	if err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("list node statuses: %w", err)
+	}
+	overrides, err := s.cfg.Store.ListNodeOverrides(ctx)
+	if err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("list node overrides: %w", err)
+	}
+	faultAcks, err := s.cfg.Store.ListFaultAcks(ctx)
+	if err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("list fault acks: %w", err)
+	}
+	profiles, err := s.cfg.Store.ListProfiles(ctx)
+	if err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("list profiles: %w", err)
+	}
+	pools, err := s.cfg.Store.ListNodePools(ctx)
+	if err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("list node pools: %w", err)
+	}
+	faults, err := s.cfg.Store.ListFaultPolicies(ctx)
+	if err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("list fault policies: %w", err)
+	}
 
+	now := time.Now().UTC()
 	details := make([]NodeDetail, 0, len(nodes))
 	for _, n := range nodes {
 		d := NodeDetail{
@@ -1099,7 +1594,6 @@ func (s *Server) aggregateCluster(ctx context.Context) ([]NodeDetail, []*v1alpha
 			Phase:          "Offline",
 		}
 
-		// Match active MockNodePools.
 		var matched []*v1alpha1.MockNodePool
 		for _, p := range pools {
 			if !p.Spec.Paused && p.MatchesNode(n.Labels) {
@@ -1126,8 +1620,14 @@ func (s *Server) aggregateCluster(ctx context.Context) ([]NodeDetail, []*v1alpha
 		if st, ok := statuses[n.Name]; ok {
 			stCopy := st
 			d.Status = &stCopy
-			d.AgentOnline = true
-			d.Phase = st.Phase
+			if IsStatusFresh(st, now, s.cfg.StatusStaleThreshold) {
+				d.AgentOnline = true
+				d.Phase = st.Phase
+			} else {
+				// Codex P1-23: Mark stale heartbeat agents Offline!
+				d.AgentOnline = false
+				d.Phase = "Offline"
+			}
 			if d.ProfileName == "" && st.AppliedProfileName != "" {
 				d.ProfileName = st.AppliedProfileName
 			}
@@ -1143,12 +1643,33 @@ func (s *Server) aggregateCluster(ctx context.Context) ([]NodeDetail, []*v1alpha
 	return details, profiles, pools, faults, nil
 }
 
-func sanitizeDNSName(raw string) string {
+// PerNodePoolName returns a collision-free, DNS-safe, bounded (<= 48 char) MockNodePool name for nodeName (Codex P0-04, P0-09).
+func PerNodePoolName(nodeName string) string {
+	return perNodePoolName(nodeName)
+}
+
+// PerNodeProfileName returns a collision-free, DNS-safe, bounded (<= 56 char) MockAcceleratorProfile name for nodeName (Codex P0-04, P0-09).
+func PerNodeProfileName(nodeName string) string {
+	return perNodeProfileName(nodeName)
+}
+
+func perNodePoolName(nodeName string) string {
+	sum := sha256.Sum256([]byte(nodeName))
+	h := hex.EncodeToString(sum[:])[:8]
+	slug := sanitizeDNSName(nodeName, 32)
+	return fmt.Sprintf("node-%s-%s", slug, h)
+}
+
+func perNodeProfileName(nodeName string) string {
+	return perNodePoolName(nodeName) + "-profile"
+}
+
+func sanitizeDNSName(raw string, maxLen int) string {
 	s := strings.ToLower(strings.TrimSpace(raw))
 	s = invalidDNSChars.ReplaceAllString(s, "-")
 	s = strings.Trim(s, "-")
-	if len(s) > 48 {
-		s = strings.TrimRight(s[:48], "-")
+	if len(s) > maxLen {
+		s = strings.TrimRight(s[:maxLen], "-")
 	}
 	if s == "" {
 		return "node"
@@ -1156,17 +1677,48 @@ func sanitizeDNSName(raw string) string {
 	return s
 }
 
-func perNodePoolName(nodeName string) string {
-	return "node-" + sanitizeDNSName(nodeName)
+func isConsoleManaged(labels map[string]string) bool {
+	return labels[controller.ManagedByLabelKey] == ConsoleManagedByValue
 }
 
-func perNodeProfileName(nodeName string) string {
-	return "node-" + sanitizeDNSName(nodeName) + "-profile"
+func isOwnedPerNodePool(p *v1alpha1.MockNodePool, nodeName string) bool {
+	if p == nil || !isConsoleManaged(p.Metadata.Labels) || p.Metadata.Labels[BindingModeLabelKey] != BindingModePerNode {
+		return false
+	}
+	if anno := p.Metadata.Annotations[controller.TargetNodeLabelKey]; anno != "" {
+		return anno == nodeName
+	}
+	lbl := p.Metadata.Labels[controller.TargetNodeLabelKey]
+	return lbl == nodeName || lbl == agent.BoundedLabelValue(nodeName)
+}
+
+func isOwnedPerNodeProfile(p *v1alpha1.MockAcceleratorProfile, nodeName string) bool {
+	if p == nil || !isConsoleManaged(p.Metadata.Labels) || p.Metadata.Labels[BindingModeLabelKey] != BindingModePerNode {
+		return false
+	}
+	if anno := p.Metadata.Annotations[controller.TargetNodeLabelKey]; anno != "" {
+		return anno == nodeName
+	}
+	lbl := p.Metadata.Labels[controller.TargetNodeLabelKey]
+	return lbl == nodeName || lbl == agent.BoundedLabelValue(nodeName)
+}
+
+func parseDryRunParam(r *http.Request) (bool, error) {
+	v := strings.TrimSpace(r.URL.Query().Get("dryRun"))
+	switch v {
+	case "", "false":
+		return false, nil
+	case "true":
+		return true, nil
+	default:
+		return false, fmt.Errorf("invalid dryRun query value %q (allowed: true|false)", v)
+	}
 }
 
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, out any) error {
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields() // Codex P1-24: enforce strict unknown-field rejection on all JSON inputs!
 	if err := dec.Decode(out); err != nil {
 		return err
 	}
@@ -1174,6 +1726,21 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, out any) error {
 		return errors.New("request body must contain a single JSON object")
 	}
 	return nil
+}
+
+func writeKubeError(w http.ResponseWriter, fallbackCode string, err error) {
+	switch {
+	case apierrors.IsNotFound(err):
+		writeError(w, http.StatusNotFound, "NOT_FOUND", err.Error(), nil)
+	case apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err):
+		writeError(w, http.StatusConflict, "CONFLICT", err.Error(), nil)
+	case apierrors.IsForbidden(err):
+		writeError(w, http.StatusForbidden, "FORBIDDEN", err.Error(), nil)
+	case apierrors.IsInvalid(err) || apierrors.IsBadRequest(err):
+		writeError(w, http.StatusUnprocessableEntity, "INVALID_RESOURCE", err.Error(), nil)
+	default:
+		writeError(w, http.StatusInternalServerError, fallbackCode, err.Error(), nil)
+	}
 }
 
 func writeJSON(w http.ResponseWriter, code int, data any) {

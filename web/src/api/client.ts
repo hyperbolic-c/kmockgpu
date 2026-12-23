@@ -6,12 +6,20 @@ import type {
   MockFaultPolicy,
   MockNodePool,
   NodeDetail,
+  NodeGPUConfigApplyResult,
+  NodeGPUConfigDeleteResult,
   OverviewSummary,
   PreflightResult,
   Preset,
   ProfileValidationResult,
   UIConfig,
 } from '../types/api';
+
+let onUnauthorizedHandler: (() => void) | null = null;
+
+export function setUnauthorizedHandler(fn: (() => void) | null) {
+  onUnauthorizedHandler = fn;
+}
 
 export class APIError extends Error {
   status: number;
@@ -31,13 +39,17 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     credentials: 'same-origin',
     headers: {
       'Content-Type': 'application/json',
+      'X-Requested-With': 'kmockgpu-ui',
       ...(init?.headers ?? {}),
     },
     ...init,
   });
 
-  const body = await res.json().catch(() => ({}));
+  const body = await res.json().catch(() => null);
   if (!res.ok) {
+    if (res.status === 401 && path !== '/api/v1/auth/login' && onUnauthorizedHandler) {
+      onUnauthorizedHandler();
+    }
     const err = body?.error;
     throw new APIError(
       res.status,
@@ -45,6 +57,9 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       err?.message ?? res.statusText,
       err?.details,
     );
+  }
+  if (!body || typeof body !== 'object' || !('data' in body)) {
+    throw new APIError(res.status, 'MALFORMED_RESPONSE', 'Server returned unexpected JSON envelope');
   }
   return body.data as T;
 }
@@ -65,19 +80,33 @@ export const api = {
   getNode: (nodeName: string) =>
     request<NodeDetail>(`/api/v1/nodes/${encodeURIComponent(nodeName)}`),
 
-  setNodeGPUConfig: (
+  dryRunNodeGPUConfig: (
     nodeName: string,
     payload: { profileRef?: string; groups?: GroupBuildRequest[]; randomSeed?: number },
-    dryRun = false,
   ) =>
-    request<PreflightResult & { nodeName?: string; poolName?: string; profileName?: string }>(
-      `/api/v1/nodes/${encodeURIComponent(nodeName)}/gpu-config${dryRun ? '?dryRun=true' : ''}`,
+    request<PreflightResult>(
+      `/api/v1/nodes/${encodeURIComponent(nodeName)}/gpu-config?dryRun=true`,
       { method: 'PUT', body: JSON.stringify(payload) },
     ),
 
-  deleteNodeGPUConfig: (nodeName: string, dryRun = false) =>
-    request<PreflightResult & { deletedPool?: string }>(
-      `/api/v1/nodes/${encodeURIComponent(nodeName)}/gpu-config${dryRun ? '?dryRun=true' : ''}`,
+  setNodeGPUConfig: (
+    nodeName: string,
+    payload: { profileRef?: string; groups?: GroupBuildRequest[]; randomSeed?: number },
+  ) =>
+    request<NodeGPUConfigApplyResult>(
+      `/api/v1/nodes/${encodeURIComponent(nodeName)}/gpu-config`,
+      { method: 'PUT', body: JSON.stringify(payload) },
+    ),
+
+  dryRunDeleteNodeGPUConfig: (nodeName: string) =>
+    request<PreflightResult>(
+      `/api/v1/nodes/${encodeURIComponent(nodeName)}/gpu-config?dryRun=true`,
+      { method: 'DELETE' },
+    ),
+
+  deleteNodeGPUConfig: (nodeName: string) =>
+    request<NodeGPUConfigDeleteResult>(
+      `/api/v1/nodes/${encodeURIComponent(nodeName)}/gpu-config`,
       { method: 'DELETE' },
     ),
 

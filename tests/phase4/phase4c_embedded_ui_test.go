@@ -17,6 +17,8 @@ import (
 	"github.com/hyperbolic-c/kmockgpu/pkg/console/ui"
 	"github.com/hyperbolic-c/kmockgpu/pkg/controller"
 	"github.com/hyperbolic-c/kmockgpu/pkg/model"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func TestPhase4C_UIHandlerEmbeddedAndDisabledModes(t *testing.T) {
@@ -56,17 +58,26 @@ func TestPhase4C_FullThreeComponentLoopConsoleControllerAgent(t *testing.T) {
 	defer os.RemoveAll(tmpDir)
 
 	srv, cs, dyn := newTestConsoleServer(t, console.AuthModeNone, "", true)
-	seedTestNodeAndStatus(t, cs, "worker-e2e-1", map[string]string{"role": "sim"}, agent.NodeStatusDoc{
-		Phase: agent.AgentPhaseIdle,
-	})
+	_, err = cs.CoreV1().Nodes().Create(ctx, &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "worker-e2e-1",
+			Labels: map[string]string{"role": "sim", "kubernetes.io/hostname": "worker-e2e-1"},
+		},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		},
+	}, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// Wire real Controller reconciler sharing the same fake Kubernetes API + dynamic client.
-	ctrlStore := controller.NewKubeStore(cs, dyn, "rel-4c")
-	faultDisp := controller.NewConfigMapFaultDispatcher(cs, "kmockgpu-system", "rel-4c")
+	ctrlStore := controller.NewKubeStore(cs, dyn, "rel-4b")
+	faultDisp := controller.NewConfigMapFaultDispatcher(cs, "kmockgpu-system", "rel-4b")
 	rec := controller.NewReconciler(ctrlStore, faultDisp, "kmockgpu-system")
 
-	// Wire real Agent LifecycleManager starting in Idle.
-	reporter := agent.NewStatusReporter(cs, "kmockgpu-system", "worker-e2e-1", "rel-4c", 30*time.Second)
+	// Wire real Agent LifecycleManager starting in Idle (matching console release "rel-4b").
+	reporter := agent.NewStatusReporter(cs, "kmockgpu-system", "worker-e2e-1", "rel-4b", 30*time.Second)
 	lm, err := agent.NewLifecycleManager(agent.Config{
 		NodeName:        "worker-e2e-1",
 		RunRoot:         filepath.Join(tmpDir, "run"),

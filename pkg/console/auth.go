@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -25,6 +26,7 @@ const (
 
 	sessionCookieName = "kmockgpu_session"
 	sessionTTL        = 24 * time.Hour
+	csrfHeaderName    = "X-Requested-With"
 )
 
 type authenticator struct {
@@ -35,7 +37,7 @@ type authenticator struct {
 	secureCookie   bool
 }
 
-func newAuthenticator(mode AuthMode, token string, allowAnon, secureCookie bool) (*authenticator, error) {
+func newAuthenticator(mode AuthMode, token, cookieSigningKey string, allowAnon, secureCookie bool) (*authenticator, error) {
 	if mode == "" {
 		mode = AuthModeToken
 	}
@@ -44,9 +46,16 @@ func newAuthenticator(mode AuthMode, token string, allowAnon, secureCookie bool)
 		if strings.TrimSpace(token) == "" {
 			return nil, errors.New("authMode=token requires non-empty auth token")
 		}
-		key := make([]byte, 32)
-		if _, err := rand.Read(key); err != nil {
-			return nil, fmt.Errorf("generate session key: %w", err)
+		var key []byte
+		if strings.TrimSpace(cookieSigningKey) != "" {
+			// Shared deterministic signing key for multi-replica session continuity (Codex P1-06a).
+			sum := sha256.Sum256([]byte("kmockgpu-cookie-v1:" + strings.TrimSpace(cookieSigningKey)))
+			key = sum[:]
+		} else {
+			key = make([]byte, 32)
+			if _, err := rand.Read(key); err != nil {
+				return nil, fmt.Errorf("generate session key: %w", err)
+			}
 		}
 		return &authenticator{
 			mode:         mode,
@@ -67,9 +76,25 @@ func newAuthenticator(mode AuthMode, token string, allowAnon, secureCookie bool)
 	}
 }
 
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (sr *statusRecorder) WriteHeader(code int) {
+	sr.status = code
+	sr.ResponseWriter.WriteHeader(code)
+}
+
+// Flush forwards http.Flusher so SSE streams continue to work through audit middleware.
+func (sr *statusRecorder) Flush() {
+	if f, ok := sr.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
 func (a *authenticator) middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Security response headers.
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
@@ -83,37 +108,67 @@ func (a *authenticator) middleware(next http.Handler) http.Handler {
 			return
 		}
 
-		principal, ok := a.authenticateRequest(r)
+		principal, usedCookie, ok := a.authenticateRequest(r)
 		if !ok {
+			log.Printf("AUDIT principal=unauthenticated method=%s path=%s status=401 remote=%s", r.Method, r.URL.Path, r.RemoteAddr)
 			writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "authentication required", nil)
 			return
 		}
 
-		// Audit log all mutating API calls.
-		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
-			log.Printf("AUDIT principal=%s method=%s path=%s remote=%s", principal, r.Method, r.URL.RequestURI(), r.RemoteAddr)
+		isMutation := r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions
+		// Codex P1-06c: Enforce CSRF header/Origin check on cookie-authenticated mutations.
+		if isMutation && usedCookie {
+			if !verifyCookieMutationOrigin(r) {
+				log.Printf("AUDIT principal=%s method=%s path=%s status=403 reason=csrf remote=%s", principal, r.Method, r.URL.Path, r.RemoteAddr)
+				writeError(w, http.StatusForbidden, "CSRF_REJECTED", "cookie-authenticated mutations require same-origin or X-Requested-With header", nil)
+				return
+			}
 		}
-		next.ServeHTTP(w, r)
+
+		if !isMutation {
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		// Codex P2-04: Record post-completion audit log with HTTP status code and duration.
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+		log.Printf("AUDIT principal=%s method=%s path=%s dryRun=%s status=%d durationMs=%d remote=%s",
+			principal, r.Method, r.URL.Path, r.URL.Query().Get("dryRun"), rec.status, time.Since(start).Milliseconds(), r.RemoteAddr)
 	})
 }
 
-func (a *authenticator) authenticateRequest(r *http.Request) (string, bool) {
-	if a.mode == AuthModeNone && a.allowAnonymous {
-		return "anonymous", true
+func verifyCookieMutationOrigin(r *http.Request) bool {
+	if r.Header.Get(csrfHeaderName) != "" {
+		return true
 	}
-	// 1. Authorization: Bearer <token>
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin != "" {
+		u, err := url.Parse(origin)
+		if err == nil && strings.EqualFold(u.Host, r.Host) {
+			return true
+		}
+		return false
+	}
+	return false
+}
+
+func (a *authenticator) authenticateRequest(r *http.Request) (principal string, usedCookie bool, ok bool) {
+	if a.mode == AuthModeNone && a.allowAnonymous {
+		return "anonymous", false, true
+	}
 	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
 		supplied := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
 		if constantTimeEquals(supplied, a.token) {
-			return "token-bearer", true
+			return "token-bearer", false, true
 		}
-		return "", false
+		return "", false, false
 	}
-	// 2. Signed HttpOnly session cookie
 	if c, err := r.Cookie(sessionCookieName); err == nil && a.verifySessionValue(c.Value, time.Now().UTC()) {
-		return "session-cookie", true
+		return "session-cookie", true, true
 	}
-	return "", false
+	return "", false, false
 }
 
 func (a *authenticator) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -124,11 +179,12 @@ func (a *authenticator) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Token string `json:"token"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+	if err := decodeJSONBody(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", "invalid login payload", nil)
 		return
 	}
 	if !constantTimeEquals(strings.TrimSpace(req.Token), a.token) {
+		log.Printf("AUDIT principal=login-failed method=POST path=/api/v1/auth/login status=401 remote=%s", r.RemoteAddr)
 		writeError(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", "invalid access token", nil)
 		return
 	}
@@ -143,7 +199,7 @@ func (a *authenticator) handleLogin(w http.ResponseWriter, r *http.Request) {
 		SameSite: http.SameSiteStrictMode,
 		Secure:   a.secureCookie,
 	})
-	log.Printf("AUDIT principal=session-login method=POST path=/api/v1/auth/login remote=%s", r.RemoteAddr)
+	log.Printf("AUDIT principal=session-login method=POST path=/api/v1/auth/login status=200 remote=%s", r.RemoteAddr)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"authenticated": true,
 		"authMode":      a.mode,
@@ -151,7 +207,13 @@ func (a *authenticator) handleLogin(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (a *authenticator) handleLogout(w http.ResponseWriter, _ *http.Request) {
+func (a *authenticator) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if a.mode == AuthModeToken {
+		if _, usedCookie, ok := a.authenticateRequest(r); ok && usedCookie && !verifyCookieMutationOrigin(r) {
+			writeError(w, http.StatusForbidden, "CSRF_REJECTED", "logout requires same-origin or X-Requested-With header", nil)
+			return
+		}
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    "",
@@ -165,7 +227,7 @@ func (a *authenticator) handleLogout(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (a *authenticator) handleMe(w http.ResponseWriter, r *http.Request) {
-	principal, ok := a.authenticateRequest(r)
+	principal, _, ok := a.authenticateRequest(r)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"authenticated": ok,
 		"principal":     principal,
@@ -210,3 +272,6 @@ func constantTimeEquals(a, b string) bool {
 	}
 	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
+
+// Keep json import referenced cleanly via standard helpers.
+var _ = json.Marshal

@@ -133,6 +133,27 @@ jobs:
             echo "ERROR: default console.allowPodDrain=false must NOT grant pods/eviction"
             exit 1
           fi
+          # Verify P0-11/P1-06d/P1-11b fail-closed Helm guards:
+          if helm template kmockgpu deploy/helm/kmockgpu -n kmockgpu-ci \
+            --set controller.enabled=false \
+            --set console.enabled=true >/dev/null 2>&1; then
+            echo "ERROR: console.enabled=true without controller.enabled=true MUST fail Helm render"
+            exit 1
+          fi
+          if helm template kmockgpu deploy/helm/kmockgpu -n kmockgpu-ci \
+            --set controller.enabled=true \
+            --set console.enabled=true \
+            --set validatingAdmissionPolicy.enabled=false >/dev/null 2>&1; then
+            echo "ERROR: console+controller with rbac.create=true and VAP disabled MUST fail Helm render (P0-11)"
+            exit 1
+          fi
+          if helm template kmockgpu deploy/helm/kmockgpu -n kmockgpu-ci \
+            --set controller.enabled=true \
+            --set console.enabled=true \
+            --set console.authMode=none >/dev/null 2>&1; then
+            echo "ERROR: console.authMode=none without insecureAllowAnonymous=true MUST fail Helm render (P1-06d)"
+            exit 1
+          fi
           standalone="$(helm template kmockgpu deploy/helm/kmockgpu -n kmockgpu-ci \
             --set controller.enabled=true \
             --set console.enabled=true \
@@ -999,14 +1020,23 @@ jobs:
             sleep 2
           done
 
-          # 2. Port-forward Console and verify auth enforcement + embedded React UI + dynamic control loop.
+          # 2. Port-forward Console and verify auth enforcement + embedded React UI + dynamic control loop (Codex P2-CI-03).
           kubectl -n kmockgpu-system port-forward svc/kmockgpu-console 18080:8080 >/tmp/pf.log 2>&1 &
           PF_PID=$!
           trap "kill $PF_PID 2>/dev/null || true" EXIT
+          pf_ready=false
           for i in $(seq 1 20); do
-            if curl -sf http://127.0.0.1:18080/healthz >/dev/null; then break; fi
+            if curl -sf http://127.0.0.1:18080/healthz >/dev/null; then
+              pf_ready=true
+              break
+            fi
             sleep 1
           done
+          if [ "$pf_ready" != "true" ]; then
+            echo "ERROR: port-forward to kmockgpu-console failed to become healthy"
+            cat /tmp/pf.log || true
+            exit 1
+          fi
 
           # Unauthenticated API must be rejected with 401.
           code="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/api/v1/nodes)"
@@ -1021,7 +1051,7 @@ jobs:
           echo "$html" | grep -q '<script type="module"'
 
           AUTH="Authorization: Bearer ci-phase4-secret-token"
-          # 3. Assign 2x NVIDIA A100 L1 dynamically via Console API.
+          # 3. Assign 2x NVIDIA A100 L1 dynamically via Console API (also tests Codex P0-09 long Kind node name!).
           curl -sf -X PUT -H "$AUTH" -H "Content-Type: application/json" \
             -d '{"groups":[{"presetID":"nvidia-a100-80g","count":2,"mode":"whole-card","fidelity":"l1"}]}' \
             "http://127.0.0.1:18080/api/v1/nodes/${NODE_NAME}/gpu-config"
@@ -1043,7 +1073,71 @@ jobs:
             exit 1
           fi
 
-          # 4. Inject device_lost via Console FaultPolicy API & verify healthyDevices drops to 1.
+          # 4. Schedule a real 2-GPU Pod & verify reload-while-allocated is blocked fail-closed (Codex P0-01/P0-02/P1-CI-02)!
+          kubectl apply -f - <<'EOF'
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: phase4-gpu-blocker
+          spec:
+            restartPolicy: Never
+            containers:
+              - name: app
+                image: busybox:1.36
+                command: ["sh", "-c", "sleep 120"]
+                resources:
+                  limits:
+                    nvidia.com/gpu: 2
+          EOF
+          kubectl wait --for=jsonpath='{.status.phase}'=Running pod/phase4-gpu-blocker --timeout=120s
+          # Wait until agent status reflects the resolved active Pod allocation.
+          alloc_ok=false
+          for i in $(seq 1 30); do
+            st="$(kubectl -n kmockgpu-system get cm "kmockgpu-node-status-${NODE_NAME}" -o jsonpath='{.data.status\.json}' 2>/dev/null || true)"
+            if echo "$st" | grep -q '"podName":"phase4-gpu-blocker"'; then
+              alloc_ok=true
+              break
+            fi
+            sleep 2
+          done
+          if [ "$alloc_ok" != "true" ]; then
+            echo "ERROR: agent did not resolve running 2-GPU Pod allocation into node status (P0-01/P0-02)"
+            exit 1
+          fi
+          # Attempt to mutate GPU count while Pod is running -> Console preflight MUST reject with 409 Conflict!
+          conflict_code="$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "$AUTH" -H "Content-Type: application/json" \
+            -d '{"groups":[{"presetID":"nvidia-a100-80g","count":4,"mode":"whole-card","fidelity":"l1"}]}' \
+            "http://127.0.0.1:18080/api/v1/nodes/${NODE_NAME}/gpu-config")"
+          if [ "$conflict_code" != "409" ]; then
+            echo "ERROR: expected 409 Conflict mutating GPU config while active Pod runs, got $conflict_code"
+            exit 1
+          fi
+          kubectl delete pod phase4-gpu-blocker --wait=true
+
+          # Wait for allocation clearance in status, then hot-reload 2 -> 4 GPUs!
+          for i in $(seq 1 30); do
+            st="$(kubectl -n kmockgpu-system get cm "kmockgpu-node-status-${NODE_NAME}" -o jsonpath='{.data.status\.json}' 2>/dev/null || true)"
+            if ! echo "$st" | grep -q '"podName":"phase4-gpu-blocker"'; then break; fi
+            sleep 2
+          done
+          curl -sf -X PUT -H "$AUTH" -H "Content-Type: application/json" \
+            -d '{"groups":[{"presetID":"nvidia-a100-80g","count":4,"mode":"whole-card","fidelity":"l1"}]}' \
+            "http://127.0.0.1:18080/api/v1/nodes/${NODE_NAME}/gpu-config"
+          reload_ok=false
+          for i in $(seq 1 40); do
+            cap="$(kubectl get node "$NODE_NAME" -o jsonpath='{.status.capacity}')"
+            if echo "$cap" | grep -q '"nvidia.com/gpu":"4"'; then
+              reload_ok=true
+              break
+            fi
+            sleep 2
+          done
+          if [ "$reload_ok" != "true" ]; then
+            echo "ERROR: node did not hot-reload from 2 to 4 GPUs after Pod release"
+            exit 1
+          fi
+
+          # 5. Inject device_lost via Console FaultPolicy API & verify healthyDevices drops to 3.
           curl -sf -X POST -H "$AUTH" -H "Content-Type: application/json" \
             -d "{\"apiVersion\":\"kmockgpu.io/v1alpha1\",\"kind\":\"MockFaultPolicy\",\"metadata\":{\"name\":\"ci-drill-lost\"},\"spec\":{\"enabled\":true,\"nodeNames\":[\"${NODE_NAME}\"],\"deviceSelector\":{\"vendor\":\"nvidia\",\"slotKeys\":[\"card-0\"]},\"faultType\":\"device_lost\"}}" \
             http://127.0.0.1:18080/api/v1/fault-policies
@@ -1051,34 +1145,26 @@ jobs:
           fault_ok=false
           for i in $(seq 1 30); do
             ov="$(curl -sf -H "$AUTH" http://127.0.0.1:18080/api/v1/overview)"
-            if echo "$ov" | grep -q '"healthyDevices":1'; then
+            if echo "$ov" | grep -q '"healthyDevices":3'; then
               fault_ok=true
               break
             fi
             sleep 2
           done
           if [ "$fault_ok" != "true" ]; then
-            echo "ERROR: fault injection did not reflect healthyDevices=1 in Console overview"
+            echo "ERROR: fault injection did not reflect healthyDevices=3 in Console overview"
+            exit 1
+          fi
+          curl -sf -X DELETE -H "$AUTH" http://127.0.0.1:18080/api/v1/fault-policies/ci-drill-lost
+
+          # 6. Verify real VAP admission enforcement using impersonated Console SA (Codex P1-CI-03)!
+          if kubectl --as=system:serviceaccount:kmockgpu-system:kmockgpu-console -n kmockgpu-system \
+            create configmap "kmockgpu-node-profile-${NODE_NAME}-forged" --from-literal=profile.yaml=bad 2>/dev/null; then
+            echo "ERROR: Console VAP failed to deny forged profile ConfigMap creation!"
             exit 1
           fi
 
-          # 5. Remove GPU config via Console API -> verify Agent returns cleanly to Idle!
-          curl -sf -X DELETE -H "$AUTH" "http://127.0.0.1:18080/api/v1/nodes/${NODE_NAME}/gpu-config"
-          idle_ok=false
-          for i in $(seq 1 30); do
-            st="$(kubectl -n kmockgpu-system get cm "kmockgpu-node-status-${NODE_NAME}" -o jsonpath='{.data.status\.json}' 2>/dev/null || true)"
-            if echo "$st" | grep -q '"phase":"Idle"'; then
-              idle_ok=true
-              break
-            fi
-            sleep 2
-          done
-          if [ "$idle_ok" != "true" ]; then
-            echo "ERROR: node did not return to Idle after removing GPU config"
-            exit 1
-          fi
-
-          # 6. Verify graceful Helm uninstall (Console -> Controller -> Agent drain, zero residue).
+          # 7. Verify graceful Helm uninstall directly from Active state (Codex P1-CI-04: Console -> Controller -> Agent)!
           kill $PF_PID 2>/dev/null || true
           helm uninstall kmockgpu -n kmockgpu-system --wait
           if kubectl -n kmockgpu-system get cm "kmockgpu-node-status-${NODE_NAME}" 2>/dev/null; then

@@ -55,6 +55,7 @@ export interface NodeCapabilitiesSnapshot {
   nriAvailable: boolean;
   kubeletSockAvailable: boolean;
   procfsHookSupported: boolean;
+  hamiSupported: boolean;
   draEnabled: boolean;
   l1Supported: boolean;
   l2Supported: boolean;
@@ -119,7 +120,7 @@ export interface AllocationStatusSnapshot {
 
 export interface SurfaceStatus {
   name: string;
-  stage?: string;
+  stage?: number | string;
   desiredRevision: number;
   observedRevision: number;
   lastError?: string;
@@ -233,8 +234,21 @@ export interface ObjectMeta {
   name: string;
   namespace?: string;
   uid?: string;
+  resourceVersion?: string;
   labels?: Record<string, string>;
   annotations?: Record<string, string>;
+}
+
+export interface NodeGPUConfigApplyResult {
+  nodeName: string;
+  poolName: string;
+  profileName: string;
+  preflight: PreflightResult;
+}
+
+export interface NodeGPUConfigDeleteResult {
+  nodeName: string;
+  deletedPool: string;
 }
 
 export interface MockAcceleratorProfile {

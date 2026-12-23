@@ -142,22 +142,25 @@ func (k *KubeStore) UpsertNodeProfileConfigMap(ctx context.Context, namespace, n
 	}
 
 	cmName := NodeProfileConfigMapName(nodeName)
+	boundedPool := boundedLabelValue(poolName)
+	boundedNode := boundedLabelValue(nodeName)
 	labels := map[string]string{
 		ManagedByLabelKey:    ManagedByValue,
 		FaultIntentKindLabel: ProfileKindValue,
-		NodePoolLabelKey:     poolName,
-		TargetNodeLabelKey:   nodeName,
+		NodePoolLabelKey:     boundedPool,
+		TargetNodeLabelKey:   boundedNode,
 	}
 	if poolUID != "" {
-		labels[NodePoolUIDLabelKey] = poolUID
+		labels[NodePoolUIDLabelKey] = boundedLabelValue(poolUID)
 	}
 	if k.releaseName != "" {
-		labels[ReleaseNameLabelKey] = k.releaseName
+		labels[ReleaseNameLabelKey] = boundedLabelValue(k.releaseName)
 	}
 	annotations := map[string]string{
 		ProfileHashAnnotationKey:   profileHash,
 		SourcePoolAnnotationKey:    poolName,
 		SourceProfileAnnotationKey: sourceProfile,
+		TargetNodeLabelKey:         nodeName,
 	}
 
 	existing, err := k.cs.CoreV1().ConfigMaps(namespace).Get(ctx, cmName, metav1.GetOptions{})
@@ -184,13 +187,15 @@ func (k *KubeStore) UpsertNodeProfileConfigMap(ctx context.Context, namespace, n
 			namespace, cmName, ManagedByLabelKey, ManagedByValue)
 	}
 
-	// Skip no-op update when rendered profile, labels & provenance annotations already match (avoids continuous write load!).
+	// Skip no-op update when rendered profile, labels & provenance annotations already match (avoids continuous write load! Codex P2-08).
 	if existing.Data["profile.yaml"] == string(raw) &&
-		existing.Labels[NodePoolLabelKey] == poolName &&
-		existing.Labels[NodePoolUIDLabelKey] == poolUID &&
+		existing.Labels[NodePoolLabelKey] == boundedPool &&
+		existing.Labels[TargetNodeLabelKey] == boundedNode &&
+		existing.Labels[NodePoolUIDLabelKey] == boundedLabelValue(poolUID) &&
 		existing.Annotations[ProfileHashAnnotationKey] == profileHash &&
 		existing.Annotations[SourcePoolAnnotationKey] == poolName &&
-		existing.Annotations[SourceProfileAnnotationKey] == sourceProfile {
+		existing.Annotations[SourceProfileAnnotationKey] == sourceProfile &&
+		existing.Annotations[TargetNodeLabelKey] == nodeName {
 		return nil
 	}
 
@@ -227,7 +232,7 @@ func (k *KubeStore) DeleteNodeProfileConfigMap(ctx context.Context, namespace st
 	if err != nil {
 		return err
 	}
-	if !k.ownsProfileConfigMap(cur) || cur.Labels[TargetNodeLabelKey] != rec.NodeName {
+	if !k.ownsProfileConfigMap(cur) || (cur.Labels[TargetNodeLabelKey] != rec.NodeName && cur.Labels[TargetNodeLabelKey] != boundedLabelValue(rec.NodeName)) {
 		return fmt.Errorf("refusing to delete unmanaged or mismatched ConfigMap %s/%s", namespace, cmName)
 	}
 	if rec.UID != "" && string(cur.UID) != rec.UID {
@@ -255,11 +260,19 @@ func (k *KubeStore) ListManagedProfileConfigMaps(ctx context.Context, namespace 
 	}
 	out := make(map[string]ManagedConfigMapRecord, len(list.Items))
 	for _, cm := range list.Items {
-		if target := cm.Labels[TargetNodeLabelKey]; target != "" {
+		target := cm.Annotations[TargetNodeLabelKey]
+		if target == "" {
+			target = cm.Labels[TargetNodeLabelKey]
+		}
+		if target != "" {
+			poolName := cm.Annotations[SourcePoolAnnotationKey]
+			if poolName == "" {
+				poolName = cm.Labels[NodePoolLabelKey]
+			}
 			out[target] = ManagedConfigMapRecord{
 				Name:            cm.Name,
 				NodeName:        target,
-				PoolName:        cm.Labels[NodePoolLabelKey],
+				PoolName:        poolName,
 				PoolUID:         cm.Labels[NodePoolUIDLabelKey],
 				UID:             string(cm.UID),
 				ResourceVersion: cm.ResourceVersion,
@@ -375,6 +388,19 @@ func (k *KubeStore) updateCRDStatus(ctx context.Context, gvr schema.GroupVersion
 
 // decodeUnstructuredStrict strips Kubernetes server-managed metadata fields before decoding
 // the CRD body with DisallowUnknownFields on spec to catch misspelled fields (Codex P1-05, P1-06).
+func boundedLabelValue(raw string) string {
+	if len(raw) <= 63 {
+		return raw
+	}
+	sum := sha256.Sum256([]byte(raw))
+	h := hex.EncodeToString(sum[:])[:10]
+	prefix := raw[:52]
+	for len(prefix) > 0 && (prefix[len(prefix)-1] == '-' || prefix[len(prefix)-1] == '_' || prefix[len(prefix)-1] == '.') {
+		prefix = prefix[:len(prefix)-1]
+	}
+	return prefix + "-" + h
+}
+
 func decodeUnstructuredStrict(item unstructured.Unstructured, out any) error {
 	clean := map[string]any{
 		"apiVersion": item.GetAPIVersion(),

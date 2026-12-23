@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -25,7 +25,7 @@ import {
   LogoutOutlined,
   ReloadOutlined,
 } from '@ant-design/icons';
-import { api, useEventStream } from './api/client';
+import { api, setUnauthorizedHandler, useEventStream } from './api/client';
 import { OverviewPage } from './pages/OverviewPage';
 import { NodesPage } from './pages/NodesPage';
 import { ProfilesPage } from './pages/ProfilesPage';
@@ -111,6 +111,14 @@ export default function App() {
     queryFn: api.getAuthMe,
   });
 
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      queryClient.removeQueries({ predicate: (q) => q.queryKey[0] !== 'ui-config' });
+      void authQuery.refetch();
+    });
+    return () => setUnauthorizedHandler(null);
+  }, [queryClient, authQuery]);
+
   const authenticated = authQuery.data?.authenticated ?? false;
 
   const handleSSE = useCallback(() => {
@@ -131,7 +139,30 @@ export default function App() {
     );
   }
 
-  if (!authenticated && uiConfigQuery.data?.authMode === 'token') {
+  if (uiConfigQuery.isError || authQuery.isError || !uiConfigQuery.data) {
+    return (
+      <div style={{ padding: 48, maxWidth: 540, margin: '0 auto' }}>
+        <Alert
+          type="error"
+          showIcon
+          message="无法连接 kmockgpu Console"
+          description="获取控制台配置或鉴权状态失败，请检查服务端健康状态后重试。"
+          action={
+            <Button
+              onClick={() => {
+                void uiConfigQuery.refetch();
+                void authQuery.refetch();
+              }}
+            >
+              重试
+            </Button>
+          }
+        />
+      </div>
+    );
+  }
+
+  if (!authenticated && uiConfigQuery.data.authMode === 'token') {
     return <LoginScreen onSuccess={() => void authQuery.refetch()} />;
   }
 
@@ -147,8 +178,13 @@ export default function App() {
     menuItems.find((item) => location.pathname.startsWith(item.key))?.key ?? '/overview';
 
   const handleLogout = async () => {
-    await api.logout();
-    await authQuery.refetch();
+    try {
+      await api.logout();
+    } finally {
+      queryClient.clear();
+      await uiConfigQuery.refetch();
+      await authQuery.refetch();
+    }
   };
 
   return (

@@ -2,9 +2,12 @@ package console
 
 import (
 	"fmt"
-	"math"
+	"math/bits"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/hyperbolic-c/kmockgpu/api/v1alpha1"
 	"github.com/hyperbolic-c/kmockgpu/pkg/agent"
@@ -12,6 +15,15 @@ import (
 	"github.com/hyperbolic-c/kmockgpu/pkg/l1"
 	"github.com/hyperbolic-c/kmockgpu/pkg/model"
 	"github.com/hyperbolic-c/kmockgpu/pkg/ownership"
+	"github.com/hyperbolic-c/kmockgpu/pkg/vendors/defaults"
+)
+
+const (
+	// DefaultStatusStaleThreshold marks an agent Offline if its heartbeat exceeds 3x the 30s heartbeat interval (Codex P1-23).
+	DefaultStatusStaleThreshold = 90 * time.Second
+	maxFutureHeartbeatSkew      = 60 * time.Second
+	// Minimum possible encoded protobuf bytes for one Unhealthy kubelet Device entry (tag+len+health).
+	minProtoBytesPerDevice uint64 = 16
 )
 
 // PreflightCheck reports the outcome of one validation gate in the 5-step preflight engine.
@@ -41,15 +53,44 @@ type PreflightResult struct {
 	RequiresDrain       bool                    `json:"requiresDrain"`
 }
 
-// EstimateProfileWorstCaseProtoBytes calculates the maximum worst-case ListAndWatch protobuf size across all
-// resources declared in prof and returns (maxBytes, budgetLimitBytes, error).
+// PreflightOptions controls preflight evaluation scope.
+type PreflightOptions struct {
+	Now                     time.Time
+	StaleThreshold          time.Duration
+	AdditionalAffectedNodes []string // e.g., nodes previously matched by a shrinking/deleted pool (Codex P1-16)
+	RemovingPoolName        string   // pool being deleted (omitted from candidate overlap set)
+	RemovingNodeName        string   // single node being cleared back to Idle
+	CheckCapabilitiesOnAll  bool     // also validate capabilities on AdditionalAffectedNodes (shared Profile PUT)
+	RequireOnlineStatus     bool     // fail closed when target node has missing or stale agent status (Codex P1-15)
+}
+
+// IsStatusFresh checks whether a NodeStatusDoc carries a fresh, non-future heartbeat (Codex P1-23).
+func IsStatusFresh(st agent.NodeStatusDoc, now time.Time, threshold time.Duration) bool {
+	if threshold <= 0 {
+		threshold = DefaultStatusStaleThreshold
+	}
+	hb := st.HeartbeatAt
+	if hb.IsZero() {
+		hb = st.UpdatedAt
+	}
+	if hb.IsZero() {
+		return false
+	}
+	if hb.After(now.Add(maxFutureHeartbeatSkew)) {
+		return false
+	}
+	return now.Sub(hb) <= threshold
+}
+
+// EstimateProfileWorstCaseProtoBytes calculates the exact worst-case ListAndWatch protobuf size using
+// overflow-checked fast-reject guards (Codex P0-07) and actual runtime vendor ResourceProvider projections (Codex P1-21, P1-22).
 func EstimateProfileWorstCaseProtoBytes(prof *v1alpha1.MockNodeProfile) (int, int, error) {
 	if prof == nil {
 		return 0, l1.DefaultSafeListAndWatchBudget, fmt.Errorf("profile is nil")
 	}
-	maxBytes := 0
-	budgetLimit := l1.DefaultSafeListAndWatchBudget
 
+	budgetLimit := l1.DefaultSafeListAndWatchBudget
+	// Step 1 (Codex P0-07): Checked integer fast-reject BEFORE allocating any inventory or device ID slices!
 	for _, g := range prof.Spec.AcceleratorGroups {
 		limit := g.Resources.Registration.MaxListAndWatchBytes
 		if limit <= 0 {
@@ -58,72 +99,139 @@ func EstimateProfileWorstCaseProtoBytes(prof *v1alpha1.MockNodeProfile) (int, in
 		if limit < budgetLimit {
 			budgetLimit = limit
 		}
-		includeTopo := g.Resources.Registration.IncludeTopology
-		factor := g.Resources.Registration.MemoryFactor
-		if factor <= 0 {
-			factor = 1
+		if g.Count < 0 {
+			return 0, limit, fmt.Errorf("group %q has negative count %d", g.Name, g.Count)
 		}
 		memBytes := g.Resources.Allocatable.MemoryBytes
 		if memBytes == 0 {
 			memBytes = g.Resources.Physical.MemoryBytes
 		}
-		totalMiB := uint64(g.Count) * (memBytes / (1024 * 1024))
-		virtualMemUnits := int(math.Ceil(float64(totalMiB) / float64(factor)))
-
-		for _, r := range g.OwnershipPlan.Resources {
-			if r.Publisher != ownership.PublisherKmockGPU || r.AllocationEngine == ownership.EngineDRA {
-				continue
-			}
-			unitCount := g.Count
-			samplePrefix := "dev-0123456789abcdef-"
-			resLower := strings.ToLower(r.ResourceName)
-			switch {
-			case strings.Contains(resLower, "-memory") || strings.Contains(resLower, "vmemory"):
-				unitCount = virtualMemUnits
-				samplePrefix = fmt.Sprintf("%s-mem-", g.Name)
-			case strings.Contains(resLower, "-core") || strings.Contains(resLower, "vcore"):
-				unitCount = g.Count * 100
-				samplePrefix = fmt.Sprintf("%s-core-", g.Name)
-			case g.HAMi != nil && g.HAMi.Enabled && g.Vendor == model.VendorNVIDIA && resLower == "nvidia.com/gpu":
-				maxInst := g.Resources.Sharing.MaxInstances
-				if maxInst <= 0 {
-					maxInst = 4
+		factor := uint64(g.Resources.Registration.MemoryFactor)
+		if factor == 0 {
+			factor = 1
+		}
+		// Guard virtual MiB unit count against overflow & unbounded heap allocation (Ascend/Kunlun HAMi).
+		if g.HAMi != nil && g.HAMi.Enabled && (g.Vendor == model.VendorAscend || g.Vendor == model.VendorKunlunXin) {
+			memMiB := memBytes / (1024 * 1024)
+			perCardUnits := (memMiB + factor - 1) / factor
+			hi, totalUnits := bits.Mul64(uint64(g.Count), perCardUnits)
+			maxPossibleUnits := uint64(limit) / minProtoBytesPerDevice
+			if hi != 0 || totalUnits > maxPossibleUnits {
+				estBytes := uint64(limit) + 1
+				if hi == 0 {
+					hi2, prod := bits.Mul64(totalUnits, minProtoBytesPerDevice)
+					if hi2 == 0 {
+						estBytes = prod
+					}
 				}
-				unitCount = g.Count * maxInst
-				samplePrefix = "dev-0123456789abcdef-vgpu-"
+				return int(estBytes), limit, fmt.Errorf(
+					"group %q virtual memory projection (%d units, factor=%d) exceeds ListAndWatch budget %d bytes (increase memoryFactor)",
+					g.Name, totalUnits, factor, limit)
 			}
-			ids := make([]string, unitCount)
-			for i := range unitCount {
-				ids[i] = fmt.Sprintf("%s%d", samplePrefix, i)
+		}
+		// Guard MetaX sGPU GiB memory units against extreme memoryBytes DoS.
+		if g.HAMi != nil && g.HAMi.Enabled && g.Vendor == model.VendorMetaX {
+			memGiB := memBytes / (1024 * 1024 * 1024)
+			hi, totalGiB := bits.Mul64(uint64(g.Count), memGiB)
+			if hi != 0 || totalGiB > uint64(limit)/minProtoBytesPerDevice {
+				return limit + 1, limit, fmt.Errorf(
+					"group %q MetaX vmemory projection exceeds ListAndWatch budget %d bytes", g.Name, limit)
 			}
-			sz := l1.WorstCaseProtoSize(ids, includeTopo)
+		}
+	}
+
+	// Step 2 (Codex P1-21, P1-22): Project exact runtime ResourceSpecs using real vendor plugins!
+	tmpDir, err := os.MkdirTemp("", "kmock-preflight-*")
+	if err != nil {
+		return 0, budgetLimit, fmt.Errorf("create preflight temp dir: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	idStore, err := model.OpenInventoryIDStore(filepath.Join(tmpDir, "ids.json"))
+	if err != nil {
+		return 0, budgetLimit, err
+	}
+	reg := defaults.NewDefaultRegistry()
+	nodeMeta := model.NodeMeta{NodeName: "preflight-node"}
+	groups := make(map[string]model.Inventory, len(prof.Spec.AcceleratorGroups))
+	byUID := make(map[string]model.DeviceSpec)
+	for _, g := range prof.Spec.AcceleratorGroups {
+		vp, ok := reg.Get(g.Vendor)
+		if !ok {
+			return 0, budgetLimit, fmt.Errorf("vendor plugin %q not registered", g.Vendor)
+		}
+		inv, err := vp.BuildInventory(nodeMeta, g, idStore)
+		if err != nil {
+			return 0, budgetLimit, fmt.Errorf("group %q inventory projection: %w", g.Name, err)
+		}
+		groups[g.Name] = inv
+		for _, d := range inv.Devices {
+			byUID[d.Identity.UID] = d
+		}
+	}
+
+	view := model.ImmutableView{
+		NodeName:     nodeMeta.NodeName,
+		Groups:       groups,
+		DevicesByUID: byUID,
+	}
+
+	maxBytes := 0
+	for _, vp := range reg.All() {
+		rp, ok := vp.(model.ResourceProvider)
+		if !ok {
+			continue
+		}
+		specs, err := rp.BuildResources(view)
+		if err != nil {
+			return maxBytes, budgetLimit, err
+		}
+		for _, rs := range specs {
+			ids := make([]string, len(rs.Devices))
+			for i, d := range rs.Devices {
+				ids[i] = d.KubeletDevID
+			}
+			sz := l1.WorstCaseProtoSize(ids, rs.IncludeTopology)
 			if sz > maxBytes {
 				maxBytes = sz
 			}
+			limit := rs.MaxListAndWatchBytes
+			if limit <= 0 {
+				limit = budgetLimit
+			}
 			if err := l1.ValidateBudget(sz, limit); err != nil {
-				return maxBytes, limit, fmt.Errorf("group %q resource %q (%d units, factor=%d): %w", g.Name, r.ResourceName, unitCount, factor, err)
+				return maxBytes, limit, fmt.Errorf("resource %q (%d units): %w", rs.ResourceName, len(ids), err)
 			}
 		}
 	}
 	return maxBytes, budgetLimit, nil
 }
 
-// RunPreflight executes the 5-step preflight validation for a proposed profile + pool set against live cluster state.
+// RunPreflight executes the 5-step preflight validation for a proposed profile + pool mutation against live cluster state.
 func RunPreflight(
 	proposedProfile *v1alpha1.MockAcceleratorProfile,
 	proposedPool *v1alpha1.MockNodePool,
 	allPools []*v1alpha1.MockNodePool,
 	nodes []KubeNodeInfo,
 	statuses map[string]agent.NodeStatusDoc,
-	removingNodeName string,
+	opts PreflightOptions,
 ) PreflightResult {
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	staleThreshold := opts.StaleThreshold
+	if staleThreshold <= 0 {
+		staleThreshold = DefaultStatusStaleThreshold
+	}
+
 	res := PreflightResult{
 		OK:               true,
 		StatusCode:       200,
 		BudgetLimitBytes: l1.DefaultSafeListAndWatchBudget,
 	}
 
-	// Step 1: Schema validation
+	// Step 1: Schema & OwnershipPlan validation
 	if proposedProfile != nil {
 		proposedProfile.ApplyDefaults()
 		if err := proposedProfile.Validate(); err != nil {
@@ -157,7 +265,7 @@ func RunPreflight(
 		Message: "Schema and OwnershipPlan validation passed",
 	})
 
-	// Step 2: Worst-case proto.Size() budget check
+	// Step 2: Checked + runtime-projected worst-case proto.Size() budget check
 	if proposedProfile != nil {
 		nodeProf := &v1alpha1.MockNodeProfile{
 			APIVersion: v1alpha1.APIVersion,
@@ -186,7 +294,7 @@ func RunPreflight(
 		}
 	}
 
-	// Build candidate active pool set (replacing proposedPool if already present, or omitting removed pool).
+	// Build candidate active pool set.
 	candidatePools := make([]*v1alpha1.MockNodePool, 0, len(allPools)+1)
 	replaced := false
 	for _, p := range allPools {
@@ -195,7 +303,7 @@ func RunPreflight(
 			replaced = true
 			continue
 		}
-		if removingNodeName != "" && p.Metadata.Name == perNodePoolName(removingNodeName) {
+		if opts.RemovingPoolName != "" && p.Metadata.Name == opts.RemovingPoolName {
 			continue
 		}
 		candidatePools = append(candidatePools, p)
@@ -204,9 +312,9 @@ func RunPreflight(
 		candidatePools = append(candidatePools, proposedPool)
 	}
 
-	// Step 3: NodePool overlap conflict check
+	// Step 3: NodePool overlap conflict check (scoped strictly to proposedPool or affected nodes; Codex P2-01).
 	matchesByNode := make(map[string][]string)
-	var targetNodes []string
+	matchedSet := make(map[string]bool)
 	for _, n := range nodes {
 		for _, p := range candidatePools {
 			if p.Spec.Paused {
@@ -215,34 +323,56 @@ func RunPreflight(
 			if p.MatchesNode(n.Labels) {
 				matchesByNode[n.Name] = append(matchesByNode[n.Name], p.Metadata.Name)
 				if proposedPool != nil && p.Metadata.Name == proposedPool.Metadata.Name {
-					targetNodes = append(targetNodes, n.Name)
+					matchedSet[n.Name] = true
 				}
 			}
 		}
 	}
-	if removingNodeName != "" {
-		targetNodes = []string{removingNodeName}
-	}
-	sort.Strings(targetNodes)
-	res.MatchedNodes = targetNodes
 
-	for _, n := range nodes {
-		owners := matchesByNode[n.Name]
-		if len(owners) > 1 {
-			sort.Strings(owners)
-			// Only fail if proposedPool is involved in the overlap (or when checking globally).
-			involved := proposedPool == nil
-			for _, o := range owners {
-				if proposedPool != nil && o == proposedPool.Metadata.Name {
-					involved = true
-					break
+	affectedSet := make(map[string]bool, len(matchedSet)+len(opts.AdditionalAffectedNodes)+1)
+	for n := range matchedSet {
+		affectedSet[n] = true
+	}
+	for _, n := range opts.AdditionalAffectedNodes {
+		if n != "" {
+			affectedSet[n] = true
+		}
+	}
+	if opts.RemovingNodeName != "" {
+		affectedSet[opts.RemovingNodeName] = true
+	}
+
+	matchedNodes := make([]string, 0, len(matchedSet))
+	for n := range matchedSet {
+		matchedNodes = append(matchedNodes, n)
+	}
+	sort.Strings(matchedNodes)
+	res.MatchedNodes = matchedNodes
+
+	affectedNodes := make([]string, 0, len(affectedSet))
+	for n := range affectedSet {
+		affectedNodes = append(affectedNodes, n)
+	}
+	sort.Strings(affectedNodes)
+
+	if proposedPool != nil {
+		for _, n := range nodes {
+			owners := matchesByNode[n.Name]
+			if len(owners) > 1 {
+				sort.Strings(owners)
+				involved := false
+				for _, o := range owners {
+					if o == proposedPool.Metadata.Name {
+						involved = true
+						break
+					}
 				}
-			}
-			if involved {
-				res.ConflictedNodes = append(res.ConflictedNodes, NodeConflict{
-					NodeName: n.Name,
-					Pools:    owners,
-				})
+				if involved {
+					res.ConflictedNodes = append(res.ConflictedNodes, NodeConflict{
+						NodeName: n.Name,
+						Pools:    owners,
+					})
+				}
 			}
 		}
 	}
@@ -261,15 +391,20 @@ func RunPreflight(
 		res.Checks = append(res.Checks, PreflightCheck{
 			Name:    "pool_overlap",
 			Passed:  true,
-			Message: fmt.Sprintf("No pool overlap conflicts (%d target node(s) matched)", len(targetNodes)),
+			Message: fmt.Sprintf("No pool overlap conflicts (%d target node(s) affected)", len(affectedNodes)),
 		})
 	}
 
-	// Step 4: Target node capability & external plugin conflict check
-	if proposedProfile != nil && len(targetNodes) > 0 {
+	// Step 4: Target node capability, freshness & external plugin conflict check (Codex P1-01, P1-15, P1-23).
+	capTargets := matchedNodes
+	if opts.CheckCapabilitiesOnAll {
+		capTargets = affectedNodes
+	}
+	if proposedProfile != nil && len(capTargets) > 0 {
 		var capErrs []string
 		needsL2 := false
 		needsDRA := false
+		needsHAMi := false
 		kmockResources := make(map[string]bool)
 		for _, g := range proposedProfile.Spec.AcceleratorGroups {
 			if g.Fidelity == ownership.FidelityL2 {
@@ -278,15 +413,21 @@ func RunPreflight(
 			if dra.GroupUsesDRA(g) {
 				needsDRA = true
 			}
+			if g.HAMi != nil && g.HAMi.Enabled {
+				needsHAMi = true
+			}
 			for _, r := range g.OwnershipPlan.Resources {
 				if r.Publisher == ownership.PublisherKmockGPU {
 					kmockResources[r.ResourceName] = true
 				}
 			}
 		}
-		for _, nodeName := range targetNodes {
+		for _, nodeName := range capTargets {
 			st, hasStatus := statuses[nodeName]
-			if !hasStatus {
+			if !hasStatus || !IsStatusFresh(st, now, staleThreshold) {
+				if opts.RequireOnlineStatus {
+					capErrs = append(capErrs, fmt.Sprintf("node %q agent status is missing or stale (fail-closed)", nodeName))
+				}
 				continue
 			}
 			if needsL2 && !st.Capabilities.L2Supported {
@@ -298,6 +439,9 @@ func RunPreflight(
 			}
 			if needsDRA && !st.Capabilities.DRAEnabled {
 				capErrs = append(capErrs, fmt.Sprintf("node %q agent does not have DRA enabled (--enable-dra=true)", nodeName))
+			}
+			if needsHAMi && !st.Capabilities.HAMiSupported {
+				capErrs = append(capErrs, fmt.Sprintf("node %q agent does not have HAMi Pod coordination enabled (rbac.l1bHAMiEnabled=true)", nodeName))
 			}
 			for _, extRes := range st.Capabilities.ObservedExternalPlugins {
 				if kmockResources[extRes] {
@@ -318,13 +462,13 @@ func RunPreflight(
 			res.Checks = append(res.Checks, PreflightCheck{
 				Name:    "node_capabilities",
 				Passed:  true,
-				Message: "All target nodes satisfy fidelity, DRA, and external-plugin checks",
+				Message: "All target nodes satisfy fidelity, HAMi, DRA, and external-plugin checks",
 			})
 		}
 	}
 
-	// Step 5: Active GPU Pod allocation guard
-	for _, nodeName := range targetNodes {
+	// Step 5: Active GPU Pod allocation guard across ALL affected nodes (old ∪ new; Codex P1-16).
+	for _, nodeName := range affectedNodes {
 		st, hasStatus := statuses[nodeName]
 		if !hasStatus {
 			continue
@@ -342,11 +486,11 @@ func RunPreflight(
 				Namespace:     alloc.Namespace,
 				PodName:       alloc.PodName,
 				ContainerName: alloc.ContainerName,
+				Source:        alloc.Source,
 				Devices:       devs,
 			})
 		}
 		for _, bp := range st.BlockingPods {
-			// Deduplicate if already captured from Allocations.
 			dup := false
 			for _, existing := range res.BlockingPods {
 				if existing.PodUID == bp.PodUID && existing.ContainerName == bp.ContainerName {

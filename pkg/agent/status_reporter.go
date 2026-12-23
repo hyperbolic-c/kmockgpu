@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 )
 
@@ -38,7 +40,25 @@ const (
 	statusTargetNodeLabelKey = "kmockgpu.io/target-node"
 	statusReleaseLabelKey    = "kmockgpu.io/release"
 	statusDataKey            = "status.json"
+	maxStatusJSONBytes       = 512 * 1024 // Codex P1-10: keep well under Kubernetes 1 MiB ConfigMap limit
 )
+
+// BoundedLabelValue guarantees any label value fits within Kubernetes' 63-character limit with a deterministic
+// hash suffix when truncated (Codex P0-09, P2-08).
+func BoundedLabelValue(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) <= 63 {
+		return s
+	}
+	sum := sha256.Sum256([]byte(s))
+	h := hex.EncodeToString(sum[:])[:10]
+	prefix := s[:52]
+	prefix = strings.TrimRight(prefix, "-_.")
+	if prefix == "" {
+		return "h-" + h
+	}
+	return prefix + "-" + h
+}
 
 // NodeStatusConfigMapName returns the deterministic namespaced ConfigMap name for nodeName status.
 func NodeStatusConfigMapName(nodeName string) string {
@@ -47,11 +67,12 @@ func NodeStatusConfigMapName(nodeName string) string {
 
 // BlockingPodInfo identifies an active GPU Pod/container blocking a destructive profile reload or removal.
 type BlockingPodInfo struct {
-	PodUID        string   `json:"podUID"`
-	Namespace     string   `json:"namespace"`
-	PodName       string   `json:"podName"`
-	ContainerName string   `json:"containerName"`
-	Devices       []string `json:"devices,omitempty"`
+	PodUID        string                 `json:"podUID"`
+	Namespace     string                 `json:"namespace"`
+	PodName       string                 `json:"podName"`
+	ContainerName string                 `json:"containerName"`
+	Source        model.AllocationSource `json:"source,omitempty"`
+	Devices       []string               `json:"devices,omitempty"`
 }
 
 // NodeCapabilitiesSnapshot captures node-local doctor probes & observed external plugins for Console preflight.
@@ -61,6 +82,7 @@ type NodeCapabilitiesSnapshot struct {
 	NRIAvailable            bool     `json:"nriAvailable"`
 	KubeletSockAvailable    bool     `json:"kubeletSockAvailable"`
 	ProcfsHookSupported     bool     `json:"procfsHookSupported"`
+	HAMiSupported           bool     `json:"hamiSupported"`
 	DRAEnabled              bool     `json:"draEnabled"`
 	L1Supported             bool     `json:"l1Supported"`
 	L2Supported             bool     `json:"l2Supported"`
@@ -109,11 +131,12 @@ type DeviceStatusSnapshot struct {
 
 // AllocationEntrySnapshot summarizes a single device allocation within a container AllocationSet.
 type AllocationEntrySnapshot struct {
-	Vendor             model.VendorID `json:"vendor"`
-	ResourceName       string         `json:"resourceName"`
-	DeviceUID          string         `json:"deviceUID"`
-	MemoryBytes        uint64         `json:"memoryBytes"`
-	ComputeBasisPoints int64          `json:"computeBasisPoints"`
+	Vendor             model.VendorID         `json:"vendor"`
+	ResourceName       string                 `json:"resourceName"`
+	DeviceUID          string                 `json:"deviceUID"`
+	MemoryBytes        uint64                 `json:"memoryBytes"`
+	ComputeBasisPoints int64                  `json:"computeBasisPoints"`
+	Source             model.AllocationSource `json:"source,omitempty"`
 }
 
 // AllocationStatusSnapshot summarizes one active container AllocationSet on the node.
@@ -123,6 +146,7 @@ type AllocationStatusSnapshot struct {
 	Namespace     string                    `json:"namespace"`
 	PodName       string                    `json:"podName"`
 	ContainerName string                    `json:"containerName"`
+	Source        model.AllocationSource    `json:"source,omitempty"`
 	Phase         model.AllocationPhase     `json:"phase"`
 	Entries       []AllocationEntrySnapshot `json:"entries"`
 }
@@ -135,12 +159,14 @@ type NodeStatusDoc struct {
 	AgentVersion       string                     `json:"agentVersion,omitempty"`
 	AgentEpoch         uint64                     `json:"agentEpoch,omitempty"`
 	Revision           uint64                     `json:"revision,omitempty"`
+	StatusGeneration   uint64                     `json:"statusGeneration,omitempty"`
 	AppliedProfileName string                     `json:"appliedProfileName,omitempty"`
 	AppliedProfileHash string                     `json:"appliedProfileHash,omitempty"`
 	DesiredProfileHash string                     `json:"desiredProfileHash,omitempty"`
 	BlockedReason      string                     `json:"blockedReason,omitempty"`
 	BlockingPods       []BlockingPodInfo          `json:"blockingPods,omitempty"`
 	LastError          string                     `json:"lastError,omitempty"`
+	Truncated          bool                       `json:"truncated,omitempty"`
 	UpdatedAt          time.Time                  `json:"updatedAt"`
 	HeartbeatAt        time.Time                  `json:"heartbeatAt"`
 	Capabilities       NodeCapabilitiesSnapshot   `json:"capabilities"`
@@ -151,13 +177,14 @@ type NodeStatusDoc struct {
 }
 
 // CapabilitiesFromDoctor converts a DoctorReport + observed external plugins into NodeCapabilitiesSnapshot.
-func CapabilitiesFromDoctor(doc inject.DoctorReport, draEnabled bool, external []ownership.ObservedExternalPlugin) NodeCapabilitiesSnapshot {
+func CapabilitiesFromDoctor(doc inject.DoctorReport, hamiSupported, draEnabled bool, external []ownership.ObservedExternalPlugin) NodeCapabilitiesSnapshot {
 	snap := NodeCapabilitiesSnapshot{
 		RuntimeKind:          doc.RuntimeKind,
 		ContainerdVersion:    doc.ContainerdVersion,
 		NRIAvailable:         doc.NRIAvailable,
 		KubeletSockAvailable: doc.KubeletSockAvailable,
 		ProcfsHookSupported:  doc.ProcfsHookSupported,
+		HAMiSupported:        hamiSupported,
 		DRAEnabled:           draEnabled,
 		L1Supported:          doc.L1Supported,
 		L2Supported:          doc.L2Supported,
@@ -179,9 +206,10 @@ func CapabilitiesFromDoctor(doc inject.DoctorReport, draEnabled bool, external [
 	return snap
 }
 
-// StatusReporter writes kmockgpu-node-status-<nodeName> with semantic-hash throttling and ownership fencing.
+// StatusReporter writes kmockgpu-node-status-<nodeName> with serialized writes, monotonic generations,
+// semantic-hash throttling, byte-budget capping, and strict ownership fencing (Codex P1-09, P1-10).
 type StatusReporter struct {
-	mu                sync.Mutex
+	mu                sync.Mutex // Serializes API writes so out-of-order reports never regress status (Codex P1-09)
 	cs                kubernetes.Interface
 	namespace         string
 	nodeName          string
@@ -189,6 +217,9 @@ type StatusReporter struct {
 	heartbeatInterval time.Duration
 	lastSemanticHash  string
 	lastWriteAt       time.Time
+	gen               uint64
+	lastUID           types.UID
+	lastRV            string
 }
 
 // NewStatusReporter constructs a throttled per-node status ConfigMap reporter.
@@ -213,6 +244,9 @@ func (r *StatusReporter) Report(ctx context.Context, doc NodeStatusDoc, force bo
 	if r == nil || r.cs == nil || r.nodeName == "" {
 		return nil
 	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
 	if doc.SchemaVersion == "" {
 		doc.SchemaVersion = "v1alpha1"
 	}
@@ -234,45 +268,52 @@ func (r *StatusReporter) Report(ctx context.Context, doc NodeStatusDoc, force bo
 		return fmt.Errorf("hash node status: %w", err)
 	}
 
-	r.mu.Lock()
 	unchanged := !force && r.lastSemanticHash == semHash && !r.lastWriteAt.IsZero() && now.Sub(r.lastWriteAt) < r.heartbeatInterval
-	r.mu.Unlock()
 	if unchanged {
 		return nil
 	}
 
-	raw, err := json.Marshal(doc)
+	r.gen++
+	doc.StatusGeneration = r.gen
+
+	raw, err := marshalBoundedStatus(doc)
 	if err != nil {
 		return fmt.Errorf("marshal node status: %w", err)
 	}
 
 	cmName := NodeStatusConfigMapName(r.nodeName)
+	boundedNode := BoundedLabelValue(r.nodeName)
 	labels := map[string]string{
 		statusManagedByLabelKey:  statusManagedByValue,
 		statusResourceKindKey:    statusResourceKindValue,
-		statusTargetNodeLabelKey: r.nodeName,
+		statusTargetNodeLabelKey: boundedNode,
 	}
 	if r.releaseName != "" {
-		labels[statusReleaseLabelKey] = r.releaseName
+		labels[statusReleaseLabelKey] = BoundedLabelValue(r.releaseName)
+	}
+	annotations := map[string]string{
+		statusTargetNodeLabelKey: r.nodeName,
 	}
 
 	existing, err := r.cs.CoreV1().ConfigMaps(r.namespace).Get(ctx, cmName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		cm := &corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      cmName,
-				Namespace: r.namespace,
-				Labels:    labels,
+				Name:        cmName,
+				Namespace:   r.namespace,
+				Labels:      labels,
+				Annotations: annotations,
 			},
 			Data: map[string]string{statusDataKey: string(raw)},
 		}
-		if _, err := r.cs.CoreV1().ConfigMaps(r.namespace).Create(ctx, cm, metav1.CreateOptions{}); err != nil {
-			return fmt.Errorf("create node status ConfigMap %s/%s: %w", r.namespace, cmName, err)
+		created, cerr := r.cs.CoreV1().ConfigMaps(r.namespace).Create(ctx, cm, metav1.CreateOptions{})
+		if cerr != nil {
+			return fmt.Errorf("create node status ConfigMap %s/%s: %w", r.namespace, cmName, cerr)
 		}
-		r.mu.Lock()
 		r.lastSemanticHash = semHash
 		r.lastWriteAt = now
-		r.mu.Unlock()
+		r.lastUID = created.UID
+		r.lastRV = created.ResourceVersion
 		return nil
 	}
 	if err != nil {
@@ -288,22 +329,26 @@ func (r *StatusReporter) Report(ctx context.Context, doc NodeStatusDoc, force bo
 		cp.Data = make(map[string]string)
 	}
 	cp.Data[statusDataKey] = string(raw)
-	if _, err := r.cs.CoreV1().ConfigMaps(r.namespace).Update(ctx, cp, metav1.UpdateOptions{}); err != nil {
-		return fmt.Errorf("update node status ConfigMap %s/%s: %w", r.namespace, cmName, err)
+	updated, uerr := r.cs.CoreV1().ConfigMaps(r.namespace).Update(ctx, cp, metav1.UpdateOptions{})
+	if uerr != nil {
+		return fmt.Errorf("update node status ConfigMap %s/%s: %w", r.namespace, cmName, uerr)
 	}
 
-	r.mu.Lock()
 	r.lastSemanticHash = semHash
 	r.lastWriteAt = now
-	r.mu.Unlock()
+	r.lastUID = updated.UID
+	r.lastRV = updated.ResourceVersion
 	return nil
 }
 
-// Delete removes this node's owned kmockgpu-node-status-<nodeName> ConfigMap on graceful shutdown (E17).
+// Delete removes this node's owned kmockgpu-node-status-<nodeName> ConfigMap using strict UID/RV preconditions (E17, Codex P1-09).
 func (r *StatusReporter) Delete(ctx context.Context) error {
 	if r == nil || r.cs == nil || r.nodeName == "" {
 		return nil
 	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
 	cmName := NodeStatusConfigMapName(r.nodeName)
 	existing, err := r.cs.CoreV1().ConfigMaps(r.namespace).Get(ctx, cmName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
@@ -315,7 +360,17 @@ func (r *StatusReporter) Delete(ctx context.Context) error {
 	if !r.ownsStatusConfigMap(existing) {
 		return fmt.Errorf("refusing to delete unmanaged status ConfigMap %s/%s", r.namespace, cmName)
 	}
-	err = r.cs.CoreV1().ConfigMaps(r.namespace).Delete(ctx, cmName, metav1.DeleteOptions{})
+	if r.lastUID != "" && existing.UID != "" && existing.UID != r.lastUID {
+		// Another replacement agent instance created a newer status ConfigMap; do not delete it!
+		return nil
+	}
+	var delOpts metav1.DeleteOptions
+	if existing.UID != "" {
+		uid := existing.UID
+		rv := existing.ResourceVersion
+		delOpts.Preconditions = &metav1.Preconditions{UID: &uid, ResourceVersion: &rv}
+	}
+	err = r.cs.CoreV1().ConfigMaps(r.namespace).Delete(ctx, cmName, delOpts)
 	if apierrors.IsNotFound(err) {
 		return nil
 	}
@@ -332,23 +387,50 @@ func (r *StatusReporter) ownsStatusConfigMap(cm *corev1.ConfigMap) bool {
 	if cm.Labels[statusResourceKindKey] != statusResourceKindValue {
 		return false
 	}
-	if cm.Labels[statusTargetNodeLabelKey] != r.nodeName {
+	target := cm.Labels[statusTargetNodeLabelKey]
+	if target != r.nodeName && target != BoundedLabelValue(r.nodeName) {
 		return false
 	}
-	if r.releaseName != "" && cm.Labels[statusReleaseLabelKey] != "" && cm.Labels[statusReleaseLabelKey] != r.releaseName {
+	if r.releaseName != "" && cm.Labels[statusReleaseLabelKey] != BoundedLabelValue(r.releaseName) {
 		return false
 	}
 	return true
 }
 
 func semanticStatusHash(doc NodeStatusDoc) (string, error) {
-	// Zero timestamps so semantic hash ignores wall-clock drift.
+	// Zero timestamps & statusGeneration so semantic hash ignores wall-clock drift.
 	doc.UpdatedAt = time.Time{}
 	doc.HeartbeatAt = time.Time{}
+	doc.StatusGeneration = 0
 	raw, err := json.Marshal(doc)
 	if err != nil {
 		return "", err
 	}
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:]), nil
+}
+
+// marshalBoundedStatus enforces the 512 KiB status ceiling while preserving Phase, Capabilities,
+// BlockedReason, and compact BlockingPods (Codex P1-10).
+func marshalBoundedStatus(doc NodeStatusDoc) ([]byte, error) {
+	raw, err := json.Marshal(doc)
+	if err != nil || len(raw) <= maxStatusJSONBytes {
+		return raw, err
+	}
+	// Stage 1: Drop verbose surfaceBoard & trim device list if oversized, always preserving blockingPods & allocations summary.
+	doc.Truncated = true
+	doc.SurfaceBoard = nil
+	if len(doc.Devices) > 256 {
+		doc.Devices = doc.Devices[:256]
+	}
+	raw, err = json.Marshal(doc)
+	if err != nil || len(raw) <= maxStatusJSONBytes {
+		return raw, err
+	}
+	// Stage 2: Compact allocations to essential blocker identities.
+	doc.Devices = nil
+	if len(doc.Allocations) > 512 {
+		doc.Allocations = doc.Allocations[:512]
+	}
+	return json.Marshal(doc)
 }

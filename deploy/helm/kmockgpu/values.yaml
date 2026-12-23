@@ -2,7 +2,7 @@
 # Target Cluster Versions: Kubernetes v1.38.0 / containerd v2.4.3 / HAMi v2.11.1 / Mokka 12eb12e
 image:
   repository: ghcr.io/hyperbolic-c/kmockgpu
-  tag: v0.1.0
+  tag: v0.2.0
   pullPolicy: IfNotPresent
 
 # Least-privilege RBAC (§6.1): pods patch permission is OFF by default.
@@ -68,7 +68,9 @@ console:
   replicas: 1
   port: 8080
   authMode: token # token | none
+  insecureAllowAnonymous: false # Must be explicitly true when authMode=none (Codex P1-06d)
   authToken: "" # Auto-generated if empty when authMode=token; or provide existingSecret
+  cookieSigningKey: "" # Shared HMAC signing key across replicas (auto-generated in Secret if empty; Codex P1-06a)
   existingSecret: ""
   allowPodDrain: false
   service:

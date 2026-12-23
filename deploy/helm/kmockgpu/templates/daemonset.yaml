@@ -92,6 +92,13 @@ spec:
           ports:
             - name: metrics
               containerPort: {{ .Values.metrics.port }}
+          {{- if and .Values.controller.enabled .Values.agent.allowIdle }}
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+            periodSeconds: 5
+          {{- end }}
           readinessProbe:
             httpGet:
               path: /healthz
