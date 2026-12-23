@@ -30,19 +30,19 @@ type ProtoDevice struct {
 }
 
 // MarshalListAndWatchResponse encodes the exact protobuf wire format of
-// k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1.ListAndWatchResponse.
+// k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1.ListAndWatchResponse with minimal allocations.
 func MarshalListAndWatchResponse(devices []ProtoDevice) []byte {
-	var out []byte
+	out := make([]byte, 0, ProtoSize(devices))
+	var devBuf, topoBuf, numaBuf []byte
 	for _, dev := range devices {
-		devBytes := marshalDevice(dev)
+		devBuf = appendDevice(devBuf[:0], dev, &topoBuf, &numaBuf)
 		out = protowire.AppendTag(out, 1, protowire.BytesType)
-		out = protowire.AppendBytes(out, devBytes)
+		out = protowire.AppendBytes(out, devBuf)
 	}
 	return out
 }
 
-func marshalDevice(dev ProtoDevice) []byte {
-	var b []byte
+func appendDevice(b []byte, dev ProtoDevice, topoBuf, numaBuf *[]byte) []byte {
 	if dev.ID != "" {
 		b = protowire.AppendTag(b, 1, protowire.BytesType)
 		b = protowire.AppendString(b, dev.ID)
@@ -52,43 +52,72 @@ func marshalDevice(dev ProtoDevice) []byte {
 		b = protowire.AppendString(b, dev.Health)
 	}
 	if len(dev.NUMANodes) > 0 {
-		var topo []byte
+		topo := (*topoBuf)[:0]
 		for _, nodeID := range dev.NUMANodes {
-			var numa []byte
+			numa := (*numaBuf)[:0]
 			// Proto3 omits default 0 values on scalar int64 fields; non-zero IDs encode tag+varint.
 			if nodeID != 0 {
 				numa = protowire.AppendTag(numa, 1, protowire.VarintType)
 				numa = protowire.AppendVarint(numa, uint64(nodeID))
 			}
+			*numaBuf = numa
 			topo = protowire.AppendTag(topo, 1, protowire.BytesType)
 			topo = protowire.AppendBytes(topo, numa)
 		}
+		*topoBuf = topo
 		b = protowire.AppendTag(b, 3, protowire.BytesType)
 		b = protowire.AppendBytes(b, topo)
 	}
 	return b
 }
 
-// ProtoSize returns the exact protobuf wire size (equivalent to proto.Size()) of ListAndWatchResponse.
+func sizeDevice(id, health string, numaNodes []int64) int {
+	n := 0
+	if id != "" {
+		n += protowire.SizeTag(1) + protowire.SizeBytes(len(id))
+	}
+	if health != "" {
+		n += protowire.SizeTag(2) + protowire.SizeBytes(len(health))
+	}
+	if len(numaNodes) > 0 {
+		topoLen := 0
+		for _, nodeID := range numaNodes {
+			numaLen := 0
+			if nodeID != 0 {
+				numaLen += protowire.SizeTag(1) + protowire.SizeVarint(uint64(nodeID))
+			}
+			topoLen += protowire.SizeTag(1) + protowire.SizeBytes(numaLen)
+		}
+		n += protowire.SizeTag(3) + protowire.SizeBytes(topoLen)
+	}
+	return n
+}
+
+// ProtoSize returns the exact protobuf wire size (equivalent to proto.Size()) of ListAndWatchResponse
+// with zero heap allocations.
 func ProtoSize(devices []ProtoDevice) int {
-	return len(MarshalListAndWatchResponse(devices))
+	total := 0
+	for _, dev := range devices {
+		dl := sizeDevice(dev.ID, dev.Health, dev.NUMANodes)
+		total += protowire.SizeTag(1) + protowire.SizeBytes(dl)
+	}
+	return total
 }
 
 // WorstCaseProtoSize calculates the worst-case ListAndWatchResponse size where EVERY device
-// reports "Unhealthy" (longer than "Healthy") and carries full TopologyInfo (worst-case non-zero NUMA ID).
+// reports "Unhealthy" (longer than "Healthy") and carries full TopologyInfo (worst-case non-zero NUMA ID),
+// with zero heap allocations.
 func WorstCaseProtoSize(deviceIDs []string, includeTopology bool) int {
-	worst := make([]ProtoDevice, len(deviceIDs))
-	for i, id := range deviceIDs {
-		d := ProtoDevice{
-			ID:     id,
-			Health: HealthUnhealthy,
-		}
-		if includeTopology {
-			d.NUMANodes = []int64{1} // Non-zero NUMA ID forces full varint encoding in proto3.
-		}
-		worst[i] = d
+	var numa []int64
+	if includeTopology {
+		numa = []int64{1} // Non-zero NUMA ID forces full varint encoding in proto3.
 	}
-	return ProtoSize(worst)
+	total := 0
+	for _, id := range deviceIDs {
+		dl := sizeDevice(id, HealthUnhealthy, numa)
+		total += protowire.SizeTag(1) + protowire.SizeBytes(dl)
+	}
+	return total
 }
 
 // ValidateBudget enforces Fail-Closed startup & pre-send protobuf message budget checks (§4.2).
