@@ -16,6 +16,7 @@ import (
 	"github.com/hyperbolic-c/kmockgpu/api/v1alpha1"
 	"github.com/hyperbolic-c/kmockgpu/pkg/agent"
 	"github.com/hyperbolic-c/kmockgpu/pkg/console"
+	"github.com/hyperbolic-c/kmockgpu/pkg/console/presets"
 	"github.com/hyperbolic-c/kmockgpu/pkg/controller"
 	"github.com/hyperbolic-c/kmockgpu/pkg/l1"
 	"github.com/hyperbolic-c/kmockgpu/pkg/model"
@@ -695,5 +696,36 @@ func TestCodexPhase4_P1_SharedCookieKey_CSRF_ExternalCRDProtection_AndOverridePe
 	deleted, _, err := ovStore.DeleteIfSource("dev-same", "console", time.Now().UTC())
 	if err != nil || deleted {
 		t.Fatalf("DeleteIfSource(console) MUST NOT delete manual override on same UID: deleted=%v err=%v", deleted, err)
+	}
+}
+
+// Regression: Console runs with readOnlyRootFilesystem: true; preflight worst-case proto projection MUST
+// perform zero disk I/O even when TMPDIR is unwritable / non-existent.
+func TestPhase4_ReadOnlyRootFS_PreflightProjectionZeroDiskIO(t *testing.T) {
+	t.Setenv("TMPDIR", "/nonexistent-readonly-fs/tmp")
+	grp, err := presets.BuildAcceleratorGroup(presets.GroupBuildRequest{
+		PresetID: "nvidia-a100-80g",
+		Count:    2,
+		Mode:     presets.ModeWholeCard,
+		Fidelity: ownership.FidelityL1,
+	})
+	if err != nil {
+		t.Fatalf("BuildAcceleratorGroup: %v", err)
+	}
+	prof := &v1alpha1.MockNodeProfile{
+		APIVersion: v1alpha1.APIVersion,
+		Kind:       v1alpha1.KindProfile,
+		Metadata:   v1alpha1.ObjectMeta{Name: "ro-fs-test"},
+		Spec: v1alpha1.NodeProfileSpec{
+			AcceleratorGroups: []v1alpha1.AcceleratorGroupSpec{grp},
+		},
+	}
+	prof.ApplyDefaults()
+	sz, limit, err := console.EstimateProfileWorstCaseProtoBytes(prof)
+	if err != nil {
+		t.Fatalf("EstimateProfileWorstCaseProtoBytes failed under unwritable TMPDIR: %v", err)
+	}
+	if sz <= 0 || sz > limit {
+		t.Fatalf("unexpected projected size %d (limit %d)", sz, limit)
 	}
 }

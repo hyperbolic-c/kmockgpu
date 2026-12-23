@@ -3,8 +3,6 @@ package console
 import (
 	"fmt"
 	"math/bits"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -140,17 +138,9 @@ func EstimateProfileWorstCaseProtoBytes(prof *v1alpha1.MockNodeProfile) (int, in
 		}
 	}
 
-	// Step 2 (Codex P1-21, P1-22): Project exact runtime ResourceSpecs using real vendor plugins!
-	tmpDir, err := os.MkdirTemp("", "kmock-preflight-*")
-	if err != nil {
-		return 0, budgetLimit, fmt.Errorf("create preflight temp dir: %w", err)
-	}
-	defer os.RemoveAll(tmpDir)
-
-	idStore, err := model.OpenInventoryIDStore(filepath.Join(tmpDir, "ids.json"))
-	if err != nil {
-		return 0, budgetLimit, err
-	}
+	// Step 2 (Codex P1-21, P1-22): Project exact runtime ResourceSpecs using real vendor plugins
+	// with a pure in-memory InventoryIDStore (zero disk I/O; safe under readOnlyRootFilesystem: true).
+	idStore := model.NewInMemoryInventoryIDStore()
 	reg := defaults.NewDefaultRegistry()
 	nodeMeta := model.NodeMeta{NodeName: "preflight-node"}
 	groups := make(map[string]model.Inventory, len(prof.Spec.AcceleratorGroups))

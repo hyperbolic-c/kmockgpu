@@ -97,14 +97,16 @@ spec:
             httpGet:
               path: /readyz
               port: metrics
+            initialDelaySeconds: 2
             periodSeconds: 5
-          {{- end }}
+          {{- else }}
           readinessProbe:
             httpGet:
               path: /healthz
               port: metrics
             initialDelaySeconds: 2
             periodSeconds: 3
+          {{- end }}
           volumeMounts:
             {{- if not .Values.controller.enabled }}
             - name: profile

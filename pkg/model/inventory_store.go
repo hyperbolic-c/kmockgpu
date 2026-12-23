@@ -27,6 +27,14 @@ type InventoryIDStore struct {
 	records map[string]InventoryIDRecord // key: groupName + "|" + slotKey
 }
 
+// NewInMemoryInventoryIDStore creates an ephemeral, pure in-memory InventoryIDStore
+// with zero disk I/O (safe inside readOnlyRootFilesystem containers such as kmockgpu-console).
+func NewInMemoryInventoryIDStore() *InventoryIDStore {
+	return &InventoryIDStore{
+		records: make(map[string]InventoryIDRecord),
+	}
+}
+
 // OpenInventoryIDStore loads or initializes an InventoryIDStore at path.
 func OpenInventoryIDStore(path string) (*InventoryIDStore, error) {
 	s := &InventoryIDStore{

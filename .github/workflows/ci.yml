@@ -1052,7 +1052,7 @@ jobs:
 
           AUTH="Authorization: Bearer ci-phase4-secret-token"
           # 3. Assign 2x NVIDIA A100 L1 dynamically via Console API (also tests Codex P0-09 long Kind node name!).
-          curl -sf -X PUT -H "$AUTH" -H "Content-Type: application/json" \
+          curl -sS --fail-with-body -X PUT -H "$AUTH" -H "Content-Type: application/json" \
             -d '{"groups":[{"presetID":"nvidia-a100-80g","count":2,"mode":"whole-card","fidelity":"l1"}]}' \
             "http://127.0.0.1:18080/api/v1/nodes/${NODE_NAME}/gpu-config"
 
@@ -1120,7 +1120,7 @@ jobs:
             if ! echo "$st" | grep -q '"podName":"phase4-gpu-blocker"'; then break; fi
             sleep 2
           done
-          curl -sf -X PUT -H "$AUTH" -H "Content-Type: application/json" \
+          curl -sS --fail-with-body -X PUT -H "$AUTH" -H "Content-Type: application/json" \
             -d '{"groups":[{"presetID":"nvidia-a100-80g","count":4,"mode":"whole-card","fidelity":"l1"}]}' \
             "http://127.0.0.1:18080/api/v1/nodes/${NODE_NAME}/gpu-config"
           reload_ok=false
@@ -1138,7 +1138,7 @@ jobs:
           fi
 
           # 5. Inject device_lost via Console FaultPolicy API & verify healthyDevices drops to 3.
-          curl -sf -X POST -H "$AUTH" -H "Content-Type: application/json" \
+          curl -sS --fail-with-body -X POST -H "$AUTH" -H "Content-Type: application/json" \
             -d "{\"apiVersion\":\"kmockgpu.io/v1alpha1\",\"kind\":\"MockFaultPolicy\",\"metadata\":{\"name\":\"ci-drill-lost\"},\"spec\":{\"enabled\":true,\"nodeNames\":[\"${NODE_NAME}\"],\"deviceSelector\":{\"vendor\":\"nvidia\",\"slotKeys\":[\"card-0\"]},\"faultType\":\"device_lost\"}}" \
             http://127.0.0.1:18080/api/v1/fault-policies
 
