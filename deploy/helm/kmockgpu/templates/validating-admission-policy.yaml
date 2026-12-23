@@ -192,4 +192,47 @@ spec:
   policyName: kmockgpu-agent-configmap-scope-{{ .Release.Namespace }}
   validationActions: ["Deny"]
 {{- end }}
+{{- if .Values.console.enabled }}
+---
+# Dedicated ConfigMap ValidatingAdmissionPolicy confining kmockgpu-console mutations strictly to
+# kmockgpu-node-overrides-* in its own namespace (preventing bypass of controller profile/fault ConfigMaps; Phase 4B).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kmockgpu-console-configmap-scope-{{ .Release.Namespace }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["configmaps"]
+  matchConditions:
+    - name: is-kmockgpu-console
+      expression: "request.userInfo.username == 'system:serviceaccount:{{ .Release.Namespace }}:kmockgpu-console'"
+  validations:
+    - expression: >-
+        request.operation == 'DELETE' ?
+          (oldObject.metadata.namespace == '{{ .Release.Namespace }}' &&
+           oldObject.metadata.name.startsWith('kmockgpu-node-overrides-') &&
+           has(oldObject.metadata.labels) &&
+           'kmockgpu.io/managed-by' in oldObject.metadata.labels && oldObject.metadata.labels['kmockgpu.io/managed-by'] == 'kmockgpu-console' &&
+           'kmockgpu.io/resource-kind' in oldObject.metadata.labels && oldObject.metadata.labels['kmockgpu.io/resource-kind'] == 'node-overrides') :
+          (object.metadata.namespace == '{{ .Release.Namespace }}' &&
+           object.metadata.name.startsWith('kmockgpu-node-overrides-') &&
+           has(object.metadata.labels) &&
+           'kmockgpu.io/managed-by' in object.metadata.labels && object.metadata.labels['kmockgpu.io/managed-by'] == 'kmockgpu-console' &&
+           'kmockgpu.io/resource-kind' in object.metadata.labels && object.metadata.labels['kmockgpu.io/resource-kind'] == 'node-overrides' &&
+           (has(object.data) ? object.data : {}).all(k, k == 'overrides.json'))
+      message: "kmockgpu-console may only create, update, or delete kmockgpu-node-overrides-* ConfigMaps in its namespace."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kmockgpu-console-configmap-scope-binding-{{ .Release.Namespace }}
+spec:
+  policyName: kmockgpu-console-configmap-scope-{{ .Release.Namespace }}
+  validationActions: ["Deny"]
+{{- end }}
 {{- end }}

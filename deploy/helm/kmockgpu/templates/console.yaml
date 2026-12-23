@@ -1,0 +1,213 @@
+{{- if .Values.console.enabled }}
+{{- if .Values.rbac.create }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kmockgpu-console
+  namespace: {{ .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kmockgpu-console-{{ .Release.Namespace }}
+rules:
+  - apiGroups: ["kmockgpu.io"]
+    resources: ["mockacceleratorprofiles", "mocknodepools", "mockfaultpolicies"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["nodes", "pods"]
+    verbs: ["get", "list", "watch"]
+  {{- if .Values.console.allowPodDrain }}
+  - apiGroups: [""]
+    resources: ["pods/eviction"]
+    verbs: ["create"]
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kmockgpu-console-{{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kmockgpu-console-{{ .Release.Namespace }}
+subjects:
+  - kind: ServiceAccount
+    name: kmockgpu-console
+    namespace: {{ .Release.Namespace }}
+---
+# Namespaced Role for reading agent status/fault ConfigMaps and managing kmockgpu-node-overrides-*
+# (mutations strictly confined to kmockgpu-node-overrides-* by ValidatingAdmissionPolicy).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kmockgpu-console
+  namespace: {{ .Release.Namespace }}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kmockgpu-console
+  namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: kmockgpu-console
+subjects:
+  - kind: ServiceAccount
+    name: kmockgpu-console
+    namespace: {{ .Release.Namespace }}
+{{- end }}
+{{- if and (eq .Values.console.authMode "token") (not .Values.console.existingSecret) }}
+---
+{{- $existing := lookup "v1" "Secret" .Release.Namespace "kmockgpu-console-auth" }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: kmockgpu-console-auth
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: kmockgpu-console
+    app.kubernetes.io/instance: {{ .Release.Name }}
+type: Opaque
+data:
+  {{- if .Values.console.authToken }}
+  token: {{ .Values.console.authToken | b64enc | quote }}
+  {{- else if and $existing $existing.data (hasKey $existing.data "token") }}
+  token: {{ index $existing.data "token" | quote }}
+  {{- else }}
+  token: {{ randAlphaNum 32 | b64enc | quote }}
+  {{- end }}
+{{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kmockgpu-console
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: kmockgpu-console
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  replicas: {{ .Values.console.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kmockgpu-console
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kmockgpu-console
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      serviceAccountName: kmockgpu-console
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+      containers:
+        - name: console
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          command: ["/usr/local/bin/kmockgpu-console"]
+          args:
+            - "--namespace={{ .Release.Namespace }}"
+            - "--release-name={{ .Release.Name }}"
+            - "--listen-addr=:{{ .Values.console.port }}"
+            - "--auth-mode={{ .Values.console.authMode }}"
+            {{- if eq .Values.console.authMode "none" }}
+            - "--insecure-allow-anonymous=true"
+            {{- end }}
+            - "--allow-pod-drain={{ .Values.console.allowPodDrain }}"
+            {{- if .Values.ui.standalone.enabled }}
+            - "--ui-mode=disabled"
+            {{- else }}
+            - "--ui-mode=embedded"
+            {{- end }}
+            {{- if and .Values.console.ingress.enabled (gt (len .Values.console.ingress.tls) 0) }}
+            - "--secure-cookie=true"
+            {{- end }}
+          {{- if eq .Values.console.authMode "token" }}
+          env:
+            - name: KMOCKGPU_CONSOLE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.console.existingSecret | default "kmockgpu-console-auth" }}
+                  key: token
+          {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.console.port }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kmockgpu-console
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: kmockgpu-console
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  type: {{ .Values.console.service.type }}
+  selector:
+    app.kubernetes.io/name: kmockgpu-console
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  ports:
+    - name: http
+      port: {{ .Values.console.service.port }}
+      targetPort: http
+{{- if .Values.console.ingress.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: kmockgpu-console
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: kmockgpu-console
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  {{- with .Values.console.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- if .Values.console.ingress.className }}
+  ingressClassName: {{ .Values.console.ingress.className }}
+  {{- end }}
+  {{- with .Values.console.ingress.tls }}
+  tls:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    {{- range .Values.console.ingress.hosts }}
+    - host: {{ .host | quote }}
+      http:
+        paths:
+          {{- range .paths }}
+          - path: {{ .path }}
+            pathType: {{ .pathType }}
+            backend:
+              service:
+                name: kmockgpu-console
+                port:
+                  number: {{ $.Values.console.service.port }}
+          {{- end }}
+    {{- end }}
+{{- end }}
+{{- end }}
