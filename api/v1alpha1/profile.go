@@ -20,6 +20,7 @@ const (
 	APIVersion        = "kmockgpu.io/v1alpha1"
 	KindProfile       = "MockNodeProfile"
 	MaxGroupCardCount = 1024 // P1-06: bound validation loops against unbounded count DoS
+	MaxHAMiSplitCount = 64   // Codex P0-05: bound per-card HAMi virtual split factor
 )
 
 var (
@@ -368,6 +369,18 @@ func (p *MockNodeProfile) Validate() error {
 		}
 		if g.Count > MaxGroupCardCount {
 			errs = append(errs, fmt.Errorf("group %q count (%d) exceeds safety ceiling (%d)", g.Name, g.Count, MaxGroupCardCount))
+		}
+		if g.Resources.Sharing.MaxInstances < 0 || g.Resources.Sharing.MaxInstances > MaxHAMiSplitCount {
+			errs = append(errs, fmt.Errorf("group %q resources.sharing.maxInstances (%d) must be within [0, %d]", g.Name, g.Resources.Sharing.MaxInstances, MaxHAMiSplitCount))
+		}
+		if g.Vendor == model.VendorNVIDIA && g.HAMi != nil && g.HAMi.Enabled {
+			split := g.Resources.Sharing.MaxInstances
+			if split <= 0 {
+				split = 10
+			}
+			if g.Count > 0 && split > 0 && g.Count*split > 4096 {
+				errs = append(errs, fmt.Errorf("group %q projected NVIDIA HAMi virtual device count (%d*%d=%d) exceeds safety ceiling 4096", g.Name, g.Count, split, g.Count*split))
+			}
 		}
 		if len(g.Slots) > 0 && len(g.Slots) != g.Count {
 			errs = append(errs, fmt.Errorf("group %q slots length (%d) must equal count (%d)", g.Name, len(g.Slots), g.Count))

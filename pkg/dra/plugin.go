@@ -304,6 +304,132 @@ func (p *PluginServer) SeedClaimGeneration(claimUID string, gen uint64) {
 	}
 }
 
+// RestorePreparedClaim reconstructs an active preparedClaimRecord from WAL-replayed AllocationSets
+// after an Agent restart so subsequent NodePrepareResources retries for the same claimUID are
+// strictly idempotent (zero duplicate quota reservation) and immediately tracked for CDI renewal (Codex P0-09).
+func (p *PluginServer) RestorePreparedClaim(
+	claimUID string,
+	sets []*model.AllocationSet,
+	lookupDev func(deviceUID string) (model.DeviceSpec, bool),
+	allocDirFor func(setUID string) string,
+	poolFor func(dev model.DeviceSpec) string,
+) error {
+	if claimUID == "" || len(sets) == 0 {
+		return nil
+	}
+	var (
+		maxGen   uint64
+		setUIDs  []string
+		bindings []PreparedDeviceBinding
+		devMeta  []struct {
+			baseReq string
+			shareID string
+			pool    string
+			devName string
+		}
+	)
+	for _, s := range sets {
+		if s == nil {
+			continue
+		}
+		if s.Generation > maxGen {
+			maxGen = s.Generation
+		}
+		setUIDs = append(setUIDs, s.UID)
+		baseReq := s.ContainerName
+		shareID := ""
+		if idx := strings.IndexByte(s.ContainerName, ':'); idx > 0 {
+			baseReq = s.ContainerName[:idx]
+			shareID = s.ContainerName[idx+1:]
+		}
+		allocDir := ""
+		if allocDirFor != nil {
+			allocDir = allocDirFor(s.UID)
+		}
+		for _, e := range s.Entries {
+			dev, ok := lookupDev(e.DeviceUID)
+			if !ok {
+				continue
+			}
+			effShare := shareID
+			if effShare == "" {
+				effShare = e.PartitionUID
+			}
+			bindings = append(bindings, PreparedDeviceBinding{
+				RequestName: baseReq,
+				ShareID:     effShare,
+				Device:      dev,
+				AllocSetUID: s.UID,
+				AllocDir:    allocDir,
+			})
+			pool := p.nodeName
+			if poolFor != nil {
+				pool = poolFor(dev)
+			}
+			devMeta = append(devMeta, struct {
+				baseReq string
+				shareID string
+				pool    string
+				devName string
+			}{
+				baseReq: baseReq,
+				shareID: effShare,
+				pool:    pool,
+				devName: DRADeviceName(dev),
+			})
+		}
+	}
+	if len(bindings) == 0 {
+		return nil
+	}
+	if maxGen == 0 {
+		maxGen = 1
+	}
+
+	_, cdiIDsByKey, err := p.cdiMgr.WriteClaimSpec(
+		p.driverName,
+		claimUID,
+		maxGen,
+		p.hooks.AgentEpoch(),
+		p.hooks.CurrentRevision(),
+		bindings,
+		p.nowFunc(),
+	)
+	if err != nil {
+		return fmt.Errorf("refresh restored DRA CDI spec for claim %s: %w", claimUID, err)
+	}
+
+	outDevs := make([]*drav1.Device, 0, len(devMeta))
+	for _, m := range devMeta {
+		bKey := BindingKey(m.baseReq, m.devName, m.shareID)
+		d := &drav1.Device{
+			RequestNames: []string{m.baseReq},
+			PoolName:     m.pool,
+			DeviceName:   m.devName,
+			CdiDeviceIds: cdiIDsByKey[bKey],
+		}
+		if m.shareID != "" {
+			s := m.shareID
+			d.ShareId = &s
+		}
+		outDevs = append(outDevs, d)
+	}
+
+	p.mu.Lock()
+	if maxGen > p.claimGens[claimUID] {
+		p.claimGens[claimUID] = maxGen
+	}
+	p.prepared[claimUID] = &preparedClaimRecord{
+		claimUID:   claimUID,
+		generation: maxGen,
+		setUIDs:    setUIDs,
+		bindings:   bindings,
+		devices:    outDevs,
+	}
+	p.mu.Unlock()
+	return nil
+}
+
 // --- pluginregistration/v1.RegistrationServer ---
 
 func (p *PluginServer) GetInfo(_ context.Context, _ *registerapi.InfoRequest) (*registerapi.PluginInfo, error) {

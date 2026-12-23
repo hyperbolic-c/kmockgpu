@@ -472,7 +472,14 @@ func (k *KubeSliceStore) DeleteNodeSlices(ctx context.Context, nodeName string) 
 		return err
 	}
 	for _, item := range list.Items {
-		if err := k.cs.ResourceV1().ResourceSlices().Delete(ctx, item.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+		// Codex P1-11: Verify exact spec.nodeName match and pass UID precondition before deleting!
+		if item.Spec.NodeName == nil || *item.Spec.NodeName != nodeName {
+			continue
+		}
+		uid := item.UID
+		if err := k.cs.ResourceV1().ResourceSlices().Delete(ctx, item.Name, metav1.DeleteOptions{
+			Preconditions: &metav1.Preconditions{UID: &uid},
+		}); err != nil && !apierrors.IsNotFound(err) {
 			return err
 		}
 	}

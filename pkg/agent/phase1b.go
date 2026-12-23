@@ -28,6 +28,16 @@ func (a *NodeAgent) RegisterHAMiCodec(groupName string, codec vendors.HAMiCodec)
 			coord.SetPreCommitValidator(func(entries []model.AllocationEntry) ([]model.AllocationEntry, error) {
 				return a.validatePendingHAMiEntries(targetGroup, entries)
 			})
+			// Codex P0-04: Single transaction owner — reserve FaultEngine quota & start Scoped UDS
+			// BEFORE Pod annotation consumption or WALCommitted (NO duplicate WALCommitted!).
+			coord.SetCommitSurfaceHooks(
+				func(ctx context.Context, set *model.AllocationSet) (string, error) {
+					return a.reserveAndStartHAMiSurface(ctx, set)
+				},
+				func(setUID string) {
+					a.rollbackHAMiSurface(setUID)
+				},
+			)
 			a.txCoordsByRes[parser.PrimaryResourceName()] = coord
 			for _, sec := range parser.SecondaryResourceNames() {
 				a.txCoordsByRes[sec] = coord
@@ -37,9 +47,101 @@ func (a *NodeAgent) RegisterHAMiCodec(groupName string, codec vendors.HAMiCodec)
 	a.mu.Unlock()
 
 	if coord != nil {
-		// P0-07: Run crash recovery on startup/registration so incomplete transactions & locks from a prior crash are cleaned up!
-		_, _, _ = coord.RecoverAfterCrash()
+		// P0-02/P0-07: Run crash recovery on startup/registration and sync any recovered sets!
+		if _, _, rerr := coord.RecoverAfterCrash(); rerr == nil {
+			for _, s := range coord.ActiveAllocationSets() {
+				_, _ = a.reserveAndStartHAMiSurface(context.Background(), s)
+			}
+		}
 	}
+}
+
+// reserveAndStartHAMiSurface atomically reserves FaultEngine quota, starts the Scoped UDS surface,
+// and updates allocWatch AFTER releasing NodeAgent.mu (preventing P0-03 deadlock & P0-04 split-brain!).
+func (a *NodeAgent) reserveAndStartHAMiSurface(_ context.Context, set *model.AllocationSet) (string, error) {
+	if set == nil || set.UID == "" {
+		return "", fmt.Errorf("allocation set required")
+	}
+	a.mu.Lock()
+	if existing, ok := a.allocSets[set.UID]; ok && (existing.Phase == model.AllocationPhaseRunning || existing.Phase == model.AllocationPhaseBound) {
+		dir := a.uds.AllocationDir(existing.UID)
+		a.mu.Unlock()
+		return dir, nil
+	}
+
+	resolvedEntries := make([]model.AllocationEntry, 0, len(set.Entries))
+	batch := make([]fault.AllocationItem, 0, len(set.Entries))
+	for _, e := range set.Entries {
+		dev, ok := a.findDeviceLocked(e.DeviceUID)
+		if !ok && e.VendorUUID != "" {
+			dev, ok = a.findDeviceLocked(e.VendorUUID)
+		}
+		if !ok {
+			a.mu.Unlock()
+			return "", fmt.Errorf("device %q/%q not found in node inventory", e.DeviceUID, e.VendorUUID)
+		}
+		batch = append(batch, fault.AllocationItem{
+			DeviceUID: dev.Identity.UID,
+			MemBytes:  e.MemoryBytes,
+			ComputeBP: e.ComputeBasisPoints,
+		})
+		e.DeviceUID = dev.Identity.UID
+		e.VendorUUID = dev.Identity.VendorUUID
+		resolvedEntries = append(resolvedEntries, e)
+	}
+	if err := a.faultEngine.RecordAllocationBatch(batch); err != nil {
+		a.mu.Unlock()
+		return "", err
+	}
+
+	cp := *set
+	cp.Entries = resolvedEntries
+	cp.Phase = model.AllocationPhaseRunning
+	if err := a.uds.StartAllocationSurface(&cp); err != nil {
+		for _, item := range batch {
+			_ = a.faultEngine.ReleaseAllocation(item.DeviceUID, item.MemBytes, item.ComputeBP)
+		}
+		a.mu.Unlock()
+		return "", err
+	}
+	a.allocSets[cp.UID] = &cp
+	a.allocByContainer[containerAllocKey(cp.PodUID, cp.ContainerName)] = cp.UID
+	dir := a.uds.AllocationDir(cp.UID)
+	aw := a.allocWatch
+	a.mu.Unlock()
+
+	// Codex P0-03: Update AllocWatch AFTER releasing a.mu to eliminate lock-order inversion!
+	if aw != nil {
+		aw.UpdateFromLedger(&cp)
+	}
+	a.exporter.UpdateView(a.CurrentView())
+	return dir, nil
+}
+
+// rollbackHAMiSurface compensates FaultEngine quota & UDS surface if Pod annotation patch or WAL commit fails (Codex P0-04).
+func (a *NodeAgent) rollbackHAMiSurface(setUID string) {
+	a.mu.Lock()
+	s, ok := a.allocSets[setUID]
+	if !ok {
+		a.mu.Unlock()
+		return
+	}
+	cp := *s
+	cp.Entries = append([]model.AllocationEntry(nil), s.Entries...)
+	cp.Phase = model.AllocationPhaseFailed
+	for _, e := range cp.Entries {
+		_ = a.faultEngine.ReleaseAllocation(e.DeviceUID, e.MemoryBytes, e.ComputeBasisPoints)
+	}
+	delete(a.allocSets, setUID)
+	delete(a.allocByContainer, containerAllocKey(cp.PodUID, cp.ContainerName))
+	aw := a.allocWatch
+	a.mu.Unlock()
+
+	_ = a.uds.RevokeAllocationSet(setUID)
+	if aw != nil {
+		aw.UpdateFromLedger(&cp)
+	}
+	a.exporter.UpdateView(a.CurrentView())
 }
 
 // validatePendingHAMiEntries canonicalizes VendorUUID -> DeviceUID, verifies exact group + DP ownership
@@ -281,11 +383,14 @@ func (a *NodeAgent) CommitHAMiAllocationSet(ctx context.Context, set *model.Allo
 
 	a.allocSets[cp.UID] = &cp
 	a.allocByContainer[containerAllocKey(cp.PodUID, cp.ContainerName)] = cp.UID
-	if a.allocWatch != nil {
-		a.allocWatch.UpdateFromLedger(&cp)
-	}
+	aw := a.allocWatch
 	dir := a.uds.AllocationDir(cp.UID)
 	a.mu.Unlock()
+
+	// Codex P0-03: Notify AllocWatch AFTER releasing a.mu so lock order never inverts!
+	if aw != nil {
+		aw.UpdateFromLedger(&cp)
+	}
 
 	if err := a.Publish(ctx); err != nil {
 		return "", err

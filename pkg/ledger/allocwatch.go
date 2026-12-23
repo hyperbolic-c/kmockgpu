@@ -88,7 +88,7 @@ type resolvedObs struct {
 	podName       string
 	containerName string
 	resourceName  string
-	deviceIDs     []string
+	devices       []model.DeviceSpec // Resolved OUTSIDE w.mu to prevent lock-order inversion with NodeAgent.mu (Codex P0-03)
 	observedAt    time.Time
 }
 
@@ -139,13 +139,26 @@ func (w *MultiSourceAllocWatch) IngestPodResources(observations []AllocationObse
 				continue
 			}
 		}
+		// Resolve all DeviceSpecs BEFORE acquiring w.mu.Lock() to prevent lock-order inversion with NodeAgent.mu (Codex P0-03)!
+		var resolvedDevs []model.DeviceSpec
+		if lookup != nil {
+			seenDev := make(map[string]bool, len(obs.DeviceIDs))
+			for _, rawID := range obs.DeviceIDs {
+				dev, ok := lookup.LookupDevice(rawID)
+				if !ok || seenDev[dev.Identity.UID] {
+					continue
+				}
+				seenDev[dev.Identity.UID] = true
+				resolvedDevs = append(resolvedDevs, dev)
+			}
+		}
 		preResolved = append(preResolved, resolvedObs{
 			podUID:        podUID,
 			namespace:     obs.Namespace,
 			podName:       obs.PodName,
 			containerName: obs.ContainerName,
 			resourceName:  obs.ResourceName,
-			deviceIDs:     append([]string(nil), obs.DeviceIDs...),
+			devices:       resolvedDevs,
 			observedAt:    obs.ObservedAt,
 		})
 	}
@@ -196,15 +209,7 @@ func (w *MultiSourceAllocWatch) IngestPodResources(observations []AllocationObse
 			seenDev[e.DeviceUID] = true
 		}
 
-		for _, rawID := range r.deviceIDs {
-			if lookup == nil {
-				continue
-			}
-			dev, ok := lookup.LookupDevice(rawID)
-			if !ok {
-				// P1-14: Fail-closed on unknown device IDs (never fabricate vendor/memory from resource prefix!).
-				continue
-			}
+		for _, dev := range r.devices {
 			if seenDev[dev.Identity.UID] {
 				continue
 			}

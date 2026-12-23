@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -80,11 +81,12 @@ func main() {
 	defer stop()
 
 	var (
-		prof      *v1alpha1.MockNodeProfile
-		err       error
-		clientset kubernetes.Interface
-		kubeStore *kube.KubeClusterStore
-		nodeAgent *agent.NodeAgent
+		prof         *v1alpha1.MockNodeProfile
+		err          error
+		clientset    kubernetes.Interface
+		kubeStore    *kube.KubeClusterStore
+		nodeAgent    *agent.NodeAgent
+		nodeAgentRef atomic.Pointer[agent.NodeAgent]
 	)
 	if *clusterMode {
 		cs, cerr := kube.NewClientset(*kubeconfig)
@@ -160,8 +162,8 @@ func main() {
 		}
 		if needPods {
 			kubeStore = kube.NewKubeClusterStore(clientset, *nodeName, func(podUID string) {
-				if nodeAgent != nil {
-					if rerr := nodeAgent.ReleasePod(podUID); rerr != nil {
+				if na := nodeAgentRef.Load(); na != nil {
+					if rerr := na.ReleasePod(podUID); rerr != nil {
 						log.Printf("release deleted pod %s error: %v", podUID, rerr)
 					}
 				}
@@ -177,6 +179,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("initialize kmockgpu-agent: %v", err)
 	}
+	nodeAgentRef.Store(nodeAgent)
 
 	if err := nodeAgent.Start(ctx); err != nil {
 		log.Fatalf("start kmockgpu-agent: %v", err)

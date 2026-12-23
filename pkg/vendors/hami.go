@@ -24,6 +24,7 @@ type HAMiNodeDevice struct {
 	Devcore    int32          `json:"devcore"` // Percentage (100 = full card)
 	Type       string         `json:"type"`
 	Numa       int            `json:"numa"`
+	Mode       string         `json:"mode,omitempty"`
 	Health     bool           `json:"health"`
 	CustomInfo map[string]any `json:"custominfo,omitempty"`
 }

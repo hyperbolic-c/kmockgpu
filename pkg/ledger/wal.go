@@ -32,19 +32,23 @@ const (
 // Carries annotation context in JournalPrepared so recovery can verify whether an external K8s patch
 // already landed before a crash (P0-08).
 type WALRecord struct {
-	Seq                  uint64               `json:"seq"`
-	Timestamp            time.Time            `json:"timestamp"`
-	Type                 WALRecordType        `json:"type"`
-	TxKey                string               `json:"txKey"`
-	AllocationSet        *model.AllocationSet `json:"allocationSet,omitempty"`
-	NodeName             string               `json:"nodeName,omitempty"`
-	PodUID               string               `json:"podUID,omitempty"`
-	LockGeneration       uint64               `json:"lockGeneration,omitempty"`
-	ToAllocateKey        string               `json:"toAllocateKey,omitempty"`
-	AllocatedKey         string               `json:"allocatedKey,omitempty"`
-	ExpectedPendingVal   string               `json:"expectedPendingVal,omitempty"`
-	ExpectedAllocatedVal string               `json:"expectedAllocatedVal,omitempty"`
-	Reason               string               `json:"reason,omitempty"`
+	Seq                         uint64               `json:"seq"`
+	Timestamp                   time.Time            `json:"timestamp"`
+	Type                        WALRecordType        `json:"type"`
+	TxKey                       string               `json:"txKey"`
+	AllocationSet               *model.AllocationSet `json:"allocationSet,omitempty"`
+	NodeName                    string               `json:"nodeName,omitempty"`
+	PodUID                      string               `json:"podUID,omitempty"`
+	LockGeneration              uint64               `json:"lockGeneration,omitempty"`
+	ExternalSchedulerLock       bool                 `json:"externalSchedulerLock,omitempty"`
+	ExternalLockRawValue        string               `json:"externalLockRawValue,omitempty"`
+	ToAllocateKey               string               `json:"toAllocateKey,omitempty"`
+	AllocatedKey                string               `json:"allocatedKey,omitempty"`
+	PrePatchPendingVal          string               `json:"prePatchPendingVal,omitempty"`
+	ExpectedPendingVal          string               `json:"expectedPendingVal,omitempty"`
+	ExpectedRemainingPendingVal string               `json:"expectedRemainingPendingVal,omitempty"`
+	ExpectedAllocatedVal        string               `json:"expectedAllocatedVal,omitempty"`
+	Reason                      string               `json:"reason,omitempty"`
 }
 
 // WAL provides crash-safe, fsynced append-only persistence for AllocationSets and transactions.

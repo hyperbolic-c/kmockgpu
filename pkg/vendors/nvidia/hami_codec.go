@@ -80,6 +80,7 @@ func (c *HAMiCodec) EncodeNodeRegistration(view model.ImmutableView) (vendors.Me
 			Devcore: 100,
 			Type:    "NVIDIA-" + d.Model,
 			Numa:    d.Identity.NUMANode,
+			Mode:    "hami-core",
 			Health:  d.Healthy,
 		})
 	}

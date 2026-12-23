@@ -80,7 +80,7 @@ spec:
   validationActions: ["Deny"]
 {{- if .Values.dra.enabled }}
 ---
-# Dedicated ResourceSlice ValidatingAdmissionPolicy isolating kmockgpu-agent DRA mutations to its own Node (Codex P1-11).
+# Dedicated ResourceSlice ValidatingAdmissionPolicy isolating kmockgpu-agent DRA mutations to its own Node (Codex P0-08, P1-11).
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -104,10 +104,21 @@ spec:
     - expression: >-
         request.operation == 'DELETE' ?
           (has(oldObject.spec.nodeName) && oldObject.spec.nodeName == request.userInfo.extra['authentication.kubernetes.io/node-name'][0] &&
+           oldObject.spec.driver.endsWith('.kmockgpu.io') &&
            has(oldObject.metadata.labels) && 'kmockgpu.io/managed-by' in oldObject.metadata.labels && oldObject.metadata.labels['kmockgpu.io/managed-by'] == 'kmockgpu-dra') :
           (has(object.spec.nodeName) && object.spec.nodeName == request.userInfo.extra['authentication.kubernetes.io/node-name'][0] &&
+           object.spec.driver.endsWith('.kmockgpu.io') &&
            has(object.metadata.labels) && 'kmockgpu.io/managed-by' in object.metadata.labels && object.metadata.labels['kmockgpu.io/managed-by'] == 'kmockgpu-dra')
-      message: "kmockgpu-agent may only create, update, or delete kmockgpu-dra ResourceSlices bound to its own Node."
+      message: "kmockgpu-agent may only create, update, or delete *.kmockgpu.io kmockgpu-dra ResourceSlices bound to its own Node."
+    - expression: >-
+        request.operation != 'UPDATE' || (
+          has(oldObject.spec.nodeName) && oldObject.spec.nodeName == request.userInfo.extra['authentication.kubernetes.io/node-name'][0] &&
+          oldObject.spec.driver.endsWith('.kmockgpu.io') &&
+          has(oldObject.metadata.labels) && 'kmockgpu.io/managed-by' in oldObject.metadata.labels && oldObject.metadata.labels['kmockgpu.io/managed-by'] == 'kmockgpu-dra' &&
+          (!has(object.metadata.finalizers) && !has(oldObject.metadata.finalizers) || object.metadata.finalizers == oldObject.metadata.finalizers) &&
+          (!has(object.metadata.ownerReferences) && !has(oldObject.metadata.ownerReferences) || object.metadata.ownerReferences == oldObject.metadata.ownerReferences)
+        )
+      message: "kmockgpu-agent ResourceSlice UPDATE must preserve existing kmockgpu-dra ownership, finalizers, and ownerReferences."
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
@@ -115,6 +126,56 @@ metadata:
   name: kmockgpu-agent-dra-slice-scope-binding-{{ .Release.Namespace }}
 spec:
   policyName: kmockgpu-agent-dra-slice-scope-{{ .Release.Namespace }}
+  validationActions: ["Deny"]
+{{- end }}
+{{- if .Values.controller.enabled }}
+---
+# Dedicated ConfigMap ValidatingAdmissionPolicy confining controller-managed kmockgpu-agent writes strictly to acks.json on its own node's fault-intent ConfigMap (Codex P0-08).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kmockgpu-agent-configmap-scope-{{ .Release.Namespace }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]
+        resources: ["configmaps"]
+  matchConditions:
+    - name: is-kmockgpu-agent
+      expression: "request.userInfo.username == 'system:serviceaccount:{{ .Release.Namespace }}:kmockgpu-agent'"
+  validations:
+    - expression: >-
+        'authentication.kubernetes.io/node-name' in request.userInfo.extra &&
+        size(request.userInfo.extra['authentication.kubernetes.io/node-name']) == 1
+      message: "kmockgpu-agent token must carry a single bound node-name extra claim."
+    - expression: >-
+        object.metadata.namespace == '{{ .Release.Namespace }}' &&
+        object.metadata.name == 'kmockgpu-node-faults-' + request.userInfo.extra['authentication.kubernetes.io/node-name'][0]
+      message: "kmockgpu-agent may only update its own kmockgpu-node-faults-<nodeName> ConfigMap."
+    - expression: >-
+        (has(object.metadata.labels) ? object.metadata.labels : {}) == (has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}) &&
+        (has(object.metadata.annotations) ? object.metadata.annotations : {}) == (has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {})
+      message: "kmockgpu-agent must not mutate ConfigMap labels or annotations."
+    - expression: >-
+        (has(object.data) ? object.data : {}).all(k,
+          k == 'acks.json' ||
+          (has(oldObject.data) && k in oldObject.data && oldObject.data[k] == object.data[k])
+        ) &&
+        (has(oldObject.data) ? oldObject.data : {}).all(k,
+          k == 'acks.json' ||
+          (has(object.data) && k in object.data && object.data[k] == oldObject.data[k])
+        )
+      message: "kmockgpu-agent may only update the acks.json data key on its own fault-intent ConfigMap (intents.json is controller-owned)."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kmockgpu-agent-configmap-scope-binding-{{ .Release.Namespace }}
+spec:
+  policyName: kmockgpu-agent-configmap-scope-{{ .Release.Namespace }}
   validationActions: ["Deny"]
 {{- end }}
 {{- end }}

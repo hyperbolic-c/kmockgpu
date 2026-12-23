@@ -1,0 +1,63 @@
+apiVersion: kmockgpu.io/v1alpha1
+kind: MockNodeProfile
+metadata:
+  name: nvidia-hami-l1b
+spec:
+  randomSeed: 20261223
+  kernelLog:
+    mode: simulated
+    hostWriteAuthorized: false
+  nodeTopology:
+    numaNodes:
+      - id: 0
+        cpuList: "0-31"
+        memoryBytes: 274877906944
+      - id: 1
+        cpuList: "32-63"
+        memoryBytes: 274877906944
+    pciRootComplexes:
+      - id: "pci0000:00"
+        numaNode: 0
+      - id: "pci0000:80"
+        numaNode: 1
+  acceleratorGroups:
+    - name: nvidia-a100-hami-pool
+      vendor: nvidia
+      fidelity: l1
+      model: "A100-SXM4-80GB"
+      driverVersion: "550.163.01"
+      count: 2
+      slots:
+        - slotKey: "gpu-0"
+          pciBDF: "0000:01:00.0"
+          numaNode: 0
+          networkID: 0
+        - slotKey: "gpu-1"
+          pciBDF: "0000:81:00.0"
+          numaNode: 1
+          networkID: 1
+      ownershipPlan:
+        resources:
+          - resourceName: "nvidia.com/gpu"
+            publisher: kmockgpu
+            allocationEngine: device-plugin
+        metricsPublisher: kmockgpu
+        hardwareSurfaces: disabled
+      resources:
+        physical:
+          memoryBytes: 85899345920
+          smCount: 108
+          powerLimitMilliWatts: 400000
+        allocatable:
+          memoryBytes: 85899345920
+          computeBasisPoints: 10000
+        sharing:
+          maxInstances: 10
+        registration:
+          memoryUnit: MiB
+          memoryFactor: 1
+          maxListAndWatchBytes: 3145728
+          includeTopology: true
+      hami:
+        enabled: true
+        compatibilityVersion: v2.11.1

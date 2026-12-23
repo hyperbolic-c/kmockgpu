@@ -183,6 +183,7 @@ spec:
                               maxInstances:
                                 type: integer
                                 minimum: 0
+                                maximum: 64
                           registration:
                             type: object
                             properties:

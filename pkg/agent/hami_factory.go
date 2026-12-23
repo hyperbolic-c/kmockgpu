@@ -35,7 +35,7 @@ func BuildHAMiCodecForGroup(g v1alpha1.AcceleratorGroupSpec) (vendors.HAMiCodec,
 	case model.VendorNVIDIA:
 		return nvidia.NewHAMiCodec(nvidia.HAMiCodecConfig{
 			GroupName:     g.Name,
-			DeviceSplit:   10,
+			DeviceSplit:   nvidia.EffectiveHAMiDeviceSplit(g),
 			MemoryFactor:  memFactor,
 			CardMemoryMiB: cardMiB,
 		}), nil

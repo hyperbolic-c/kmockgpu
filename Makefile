@@ -10,6 +10,7 @@ build:
 	$(GO) build -o bin/kmockgpu-agent ./cmd/kmockgpu-agent
 	$(GO) build -o bin/kmockgpu-controller ./cmd/kmockgpu-controller
 	$(GO) build -o bin/kmockgpu-nri ./cmd/kmockgpu-nri
+	CGO_ENABLED=0 $(GO) build -trimpath -o bin/kmockgpu-procfs-hook ./cmd/kmockgpu-procfs-hook
 	$(GO) build -o bin/kmockctl ./cmd/kmockctl
 	$(GO) build -o bin/kmock-smi ./cmd/kmock-smi
 	$(GO) build -o bin/kmock-capture ./cmd/kmock-capture

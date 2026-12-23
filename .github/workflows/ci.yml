@@ -54,6 +54,7 @@ jobs:
             echo "ERROR: kmockgpu-nri must reject non-socket path go.mod"
             exit 1
           fi
+          ./bin/kmockgpu-procfs-hook --probe
           out="$(./bin/kmock-smi --vendor nvidia --profile profiles/four-vendor-l1-node.yaml)"
           echo "$out" | grep -q "No devices were found"
 
@@ -102,6 +103,7 @@ jobs:
             --set controller.enabled=true)"
           echo "$rendered" | grep -q 'resources: \["resourceslices"\]'
           echo "$rendered" | grep -q "kmockgpu-agent-dra-slice-scope-kmockgpu-ci"
+          echo "$rendered" | grep -q "kmockgpu-agent-configmap-scope-kmockgpu-ci"
           echo "$rendered" | grep -q "kmockgpu-controller"
           echo "$rendered" | grep -q "mockacceleratorprofiles"
           echo "$rendered" | grep -q 'resources: \["leases"\]'
@@ -294,3 +296,578 @@ jobs:
           kubectl -n kmockgpu-system get pods -o wide || true
           kubectl -n kmockgpu-system logs ds/kmockgpu-agent --tail=200 || true
           kubectl describe pod kmockgpu-smoke-pod || true
+
+  kind-phase3-crd-dra-e2e:
+    name: Kind Live E2E (Phase 3 CRD Controller + K8s DRA + E16 + E17)
+    runs-on: ubuntu-latest
+    needs: [unit-and-integration, helm-lint-and-template]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Helm
+        uses: azure/setup-helm@v4
+
+      - name: Install kind v0.33.0 & kubectl
+        run: |
+          curl -sSLo /tmp/kind https://kind.sigs.k8s.io/dl/v0.33.0/kind-linux-amd64
+          chmod +x /tmp/kind
+          sudo mv /tmp/kind /usr/local/bin/kind
+          kind version
+          kubectl version --client
+
+      - name: Create Kind cluster
+        run: |
+          kind create cluster --name kmockgpu-dra-e2e --wait 120s
+          kubectl get nodes -o wide
+
+      - name: Build & load kmockgpu image into Kind
+        run: |
+          docker build -t kmockgpu:ci .
+          kind load docker-image kmockgpu:ci --name kmockgpu-dra-e2e
+
+      - name: Deploy kmockgpu with CRD Controller + DRA + VAP enabled
+        run: |
+          kubectl create namespace kmockgpu-system
+          helm install kmockgpu deploy/helm/kmockgpu \
+            --namespace kmockgpu-system \
+            --set image.repository=kmockgpu \
+            --set image.tag=ci \
+            --set image.pullPolicy=Never \
+            --set controller.enabled=true \
+            --set controller.syncPeriod=3s \
+            --set dra.enabled=true \
+            --set validatingAdmissionPolicy.enabled=true
+          kubectl -n kmockgpu-system rollout status deploy/kmockgpu-controller --timeout=120s
+
+      - name: Apply MockAcceleratorProfile, MockNodePool & DRA DeviceClass
+        run: |
+          NODE_NAME="$(kubectl get nodes -o jsonpath='{.items[0].metadata.name}')"
+          kubectl label node "$NODE_NAME" kmockgpu.io/pool=dra-h100 --overwrite
+          kubectl apply -f - <<'EOF'
+          apiVersion: kmockgpu.io/v1alpha1
+          kind: MockAcceleratorProfile
+          metadata:
+            name: dra-mixed-h100-ascend
+          spec:
+            randomSeed: 20261223
+            kernelLog:
+              mode: simulated
+              hostWriteAuthorized: false
+            acceleratorGroups:
+              - name: nvidia-dra-pool
+                vendor: nvidia
+                fidelity: l1
+                model: "NVIDIA H100 80GB HBM3"
+                driverVersion: "550.163.01"
+                count: 2
+                slots:
+                  - slotKey: "gpu-0"
+                    pciBDF: "0000:01:00.0"
+                    numaNode: 0
+                    networkID: 0
+                  - slotKey: "gpu-1"
+                    pciBDF: "0000:02:00.0"
+                    numaNode: 0
+                    networkID: 1
+                ownershipPlan:
+                  resources:
+                    - resourceName: "gpu.nvidia.kmockgpu.io"
+                      publisher: kmockgpu
+                      allocationEngine: dra
+                  metricsPublisher: kmockgpu
+                  hardwareSurfaces: disabled
+                resources:
+                  physical:
+                    memoryBytes: 85899345920
+                    smCount: 132
+                    powerLimitMilliWatts: 700000
+                  allocatable:
+                    memoryBytes: 85899345920
+                    computeBasisPoints: 10000
+                dra:
+                  driverName: "gpu.nvidia.kmockgpu.io"
+                  deviceClass: "nvidia-h100"
+                  maxDevicesPerSlice: 128
+                  extraAttributes:
+                    architecture: "hopper"
+              - name: ascend-dp-pool
+                vendor: ascend
+                fidelity: l1
+                model: "Ascend910B4"
+                driverVersion: "24.1.rc2"
+                count: 2
+                slots:
+                  - slotKey: "npu-0"
+                    pciBDF: "0000:81:00.0"
+                    numaNode: 1
+                    networkID: 2
+                  - slotKey: "npu-1"
+                    pciBDF: "0000:82:00.0"
+                    numaNode: 1
+                    networkID: 3
+                ownershipPlan:
+                  resources:
+                    - resourceName: "huawei.com/Ascend910B4"
+                      publisher: kmockgpu
+                      allocationEngine: device-plugin
+                  metricsPublisher: kmockgpu
+                  hardwareSurfaces: disabled
+                resources:
+                  physical:
+                    memoryBytes: 34359738368
+                    aiCores: 20
+                    aiCPUs: 7
+                    powerLimitMilliWatts: 350000
+                  allocatable:
+                    memoryBytes: 34359738368
+                    computeBasisPoints: 10000
+          ---
+          apiVersion: kmockgpu.io/v1alpha1
+          kind: MockNodePool
+          metadata:
+            name: dra-h100-pool
+          spec:
+            nodeSelector:
+              kmockgpu.io/pool: dra-h100
+            profileRef: dra-mixed-h100-ascend
+          ---
+          apiVersion: resource.k8s.io/v1
+          kind: DeviceClass
+          metadata:
+            name: nvidia-h100
+          spec:
+            selectors:
+              - cel:
+                  expression: 'device.driver == "gpu.nvidia.kmockgpu.io"'
+          EOF
+          kubectl -n kmockgpu-system rollout status ds/kmockgpu-agent --timeout=180s
+
+      - name: Verify controller-rendered ConfigMap, DRA ResourceSlice & E16 DP coexistence
+        run: |
+          NODE_NAME="$(kubectl get nodes -o jsonpath='{.items[0].metadata.name}')"
+          kubectl -n kmockgpu-system get configmap "kmockgpu-node-profile-${NODE_NAME}"
+          for i in $(seq 1 30); do
+            slices="$(kubectl get resourceslices -l kmockgpu.io/managed-by=kmockgpu-dra -o jsonpath='{.items[*].spec.driver}')"
+            cap="$(kubectl get node "$NODE_NAME" -o jsonpath='{.status.capacity}')"
+            echo "Attempt $i slices=[$slices] cap=$cap"
+            if echo "$slices" | grep -q "gpu.nvidia.kmockgpu.io" && \
+               echo "$cap" | grep -q '"huawei.com/Ascend910B4":"2"'; then
+              if echo "$cap" | grep -q '"nvidia.com/gpu"'; then
+                echo "ERROR: E16 violation — DRA-owned NVIDIA group also published nvidia.com/gpu DP!"
+                exit 1
+              fi
+              echo "DRA ResourceSlice + disjoint Ascend DP verified!"
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1
+
+      - name: Verify real Pod scheduling with ResourceClaimTemplate & DRA NodePrepareResources CDI injection
+        run: |
+          kubectl apply -f - <<'EOF'
+          apiVersion: resource.k8s.io/v1
+          kind: ResourceClaimTemplate
+          metadata:
+            name: dra-h100-claim-tmpl
+          spec:
+            spec:
+              devices:
+                requests:
+                  - name: gpu
+                    exactly:
+                      deviceClassName: nvidia-h100
+                      count: 1
+          ---
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: kmockgpu-dra-smoke-pod
+          spec:
+            restartPolicy: Never
+            containers:
+              - name: app
+                image: busybox:1.36
+                command: ["sh", "-c", "env | grep KMOCKGPU_DRA && ls -la /run/kmockgpu/dra && sleep 2"]
+                resources:
+                  claims:
+                    - name: h100
+            resourceClaims:
+              - name: h100
+                resourceClaimTemplateName: dra-h100-claim-tmpl
+          EOF
+          kubectl wait --for=jsonpath='{.status.phase}'=Succeeded pod/kmockgpu-dra-smoke-pod --timeout=120s
+          logs="$(kubectl logs kmockgpu-dra-smoke-pod)"
+          echo "$logs"
+          echo "$logs" | grep -q "KMOCKGPU_DRA_GPU_DRIVER=gpu.nvidia.kmockgpu.io"
+          kubectl delete pod kmockgpu-dra-smoke-pod --wait=true
+
+      - name: Verify MockFaultPolicy -> fault-intent ConfigMap -> agent ack -> ResourceSlice drop
+        run: |
+          NODE_NAME="$(kubectl get nodes -o jsonpath='{.items[0].metadata.name}')"
+          kubectl apply -f - <<EOF
+          apiVersion: kmockgpu.io/v1alpha1
+          kind: MockFaultPolicy
+          metadata:
+            name: dra-gpu0-lost
+          spec:
+            enabled: true
+            nodeNames:
+              - "${NODE_NAME}"
+            deviceSelector:
+              groupName: nvidia-dra-pool
+              slotKeys:
+                - gpu-0
+            faultType: device_lost
+            action: inject
+          EOF
+          for i in $(seq 1 30); do
+            acks="$(kubectl -n kmockgpu-system get configmap "kmockgpu-node-faults-${NODE_NAME}" -o jsonpath='{.data.acks\.json}' 2>/dev/null || true)"
+            dev_count="$(kubectl get resourceslices -l kmockgpu.io/managed-by=kmockgpu-dra -o jsonpath='{.items[0].spec.devices}' | grep -o '"name":' | wc -l | tr -d ' ')"
+            echo "Attempt $i dev_count=$dev_count acks=$acks"
+            if [ "$dev_count" = "1" ] && \
+               echo "$acks" | grep -q '"faultType":"device_lost"' && \
+               echo "$acks" | grep -q '"active":true' && \
+               echo "$acks" | grep -Eq '"sequence":[1-9][0-9]*'; then
+              echo "MockFaultPolicy acknowledged (device_lost + positive sequence) and DRA ResourceSlice dropped faulted GPU!"
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1
+
+      - name: Verify graceful Helm uninstall (pre-delete controller+agent drain & zero ResourceSlice residue)
+        run: |
+          helm uninstall kmockgpu -n kmockgpu-system --wait
+          slice_out="$(kubectl get resourceslices -l kmockgpu.io/managed-by=kmockgpu-dra --no-headers)"
+          if [ -n "$slice_out" ]; then
+            echo "ERROR: residual ResourceSlice(s) remained after uninstall: $slice_out"
+            exit 1
+          fi
+          labels="$(kubectl get nodes -o jsonpath='{.items[0].metadata.labels}')"
+          if echo "$labels" | grep -q 'kmockgpu.io/managed'; then
+            echo "ERROR: residual kmockgpu managed labels remained: $labels"
+            exit 1
+          fi
+
+      - name: Diagnostics on failure
+        if: failure()
+        run: |
+          kubectl get nodes -o yaml || true
+          kubectl get resourceslices -o yaml || true
+          kubectl get mocknodepools,mockfaultpolicies -o yaml || true
+          kubectl -n kmockgpu-system get cm,pods -o wide || true
+          kubectl -n kmockgpu-system logs deploy/kmockgpu-controller --tail=200 || true
+          kubectl -n kmockgpu-system logs ds/kmockgpu-agent --tail=200 || true
+          kubectl describe pod kmockgpu-dra-smoke-pod || true
+
+  kind-hami-l1b-e2e:
+    name: Kind Live E2E (Real HAMi Scheduler L1-B Shared-GPU Binpack)
+    runs-on: ubuntu-latest
+    needs: [unit-and-integration, helm-lint-and-template]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Helm
+        uses: azure/setup-helm@v4
+
+      - name: Install kind v0.33.0 & kubectl
+        run: |
+          curl -sSLo /tmp/kind https://kind.sigs.k8s.io/dl/v0.33.0/kind-linux-amd64
+          chmod +x /tmp/kind
+          sudo mv /tmp/kind /usr/local/bin/kind
+
+      - name: Create Kind cluster
+        run: |
+          kind create cluster --name kmockgpu-hami-e2e --wait 120s
+          kubectl get nodes -o wide
+
+      - name: Build & load kmockgpu image into Kind
+        run: |
+          docker build -t kmockgpu:ci .
+          kind load docker-image kmockgpu:ci --name kmockgpu-hami-e2e
+
+      - name: Deploy kmockgpu with NVIDIA HAMi L1-B profile + VAP
+        run: |
+          kubectl create namespace kmockgpu-system
+          kubectl -n kmockgpu-system create configmap kmockgpu-node-profile \
+            --from-file=profile.yaml=profiles/nvidia-hami-l1b.yaml
+          helm install kmockgpu deploy/helm/kmockgpu \
+            --namespace kmockgpu-system \
+            --set image.repository=kmockgpu \
+            --set image.tag=ci \
+            --set image.pullPolicy=Never \
+            --set rbac.l1bHAMiEnabled=true \
+            --set validatingAdmissionPolicy.enabled=true \
+            --wait --timeout 180s
+          kubectl -n kmockgpu-system rollout status ds/kmockgpu-agent --timeout=120s
+
+      - name: Verify virtual nvidia.com/gpu=20 capacity & hami.io/node-nvidia-register
+        run: |
+          NODE_NAME="$(kubectl get nodes -o jsonpath='{.items[0].metadata.name}')"
+          for i in $(seq 1 30); do
+            cap="$(kubectl get node "$NODE_NAME" -o jsonpath='{.status.capacity}')"
+            reg="$(kubectl get node "$NODE_NAME" -o jsonpath='{.metadata.annotations.hami\.io/node-nvidia-register}')"
+            echo "Attempt $i cap=$cap"
+            if echo "$cap" | grep -q '"nvidia.com/gpu":"20"' && \
+               echo "$reg" | grep -q '"mode":"hami-core"' && \
+               echo "$reg" | grep -q '"count":10'; then
+              echo "kmockgpu HAMi L1-B node registration verified: $reg"
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1
+
+      - name: Install real HAMi v2.11.1 Scheduler + Webhook (without HAMi device-plugin on node)
+        run: |
+          helm repo add hami-charts https://project-hami.github.io/HAMi/
+          helm repo update
+          K8S_VER="$(kubectl version -o json | jq -r '.serverVersion.gitVersion')"
+          echo "Cluster Kubernetes version: $K8S_VER"
+          helm install hami hami-charts/hami \
+            --version 2.11.1 \
+            --namespace kube-system \
+            --set "scheduler.kubeScheduler.image.tag=${K8S_VER}" \
+            --set scheduler.defaultSchedulerPolicy.gpuSchedulerPolicy=binpack \
+            --set scheduler.defaultSchedulerPolicy.nodeSchedulerPolicy=binpack \
+            --set devicePlugin.enabled=false \
+            --wait --timeout 240s
+          kubectl -n kube-system get pods -l app.kubernetes.io/instance=hami -o wide
+
+      - name: Schedule two concurrent fractional vGPU Pods & verify real HAMi v2.11.1 binpacks both onto the same GPU UUID
+        run: |
+          kubectl apply -f - <<'EOF'
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: hami-vgpu-pod-1
+          spec:
+            restartPolicy: Never
+            containers:
+              - name: app
+                image: busybox:1.36
+                command: ["sh", "-c", "env | grep KMOCKGPU && cat /run/kmockgpu/allocation/snapshot.json && sleep 45"]
+                resources:
+                  limits:
+                    nvidia.com/gpu: 1
+                    nvidia.com/gpumem: 10240
+          EOF
+          kubectl wait --for=jsonpath='{.status.phase}'=Running pod/hami-vgpu-pod-1 --timeout=120s
+          kubectl apply -f - <<'EOF'
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: hami-vgpu-pod-2
+          spec:
+            restartPolicy: Never
+            containers:
+              - name: app
+                image: busybox:1.36
+                command: ["sh", "-c", "env | grep KMOCKGPU && cat /run/kmockgpu/allocation/snapshot.json && sleep 5"]
+                resources:
+                  limits:
+                    nvidia.com/gpu: 1
+                    nvidia.com/gpumem: 20480
+          EOF
+          kubectl wait --for=jsonpath='{.status.phase}'=Running pod/hami-vgpu-pod-2 --timeout=120s
+          # Confirm TRUE concurrent overlap: Pod 1 is STILL Running while Pod 2 is Running!
+          phase1="$(kubectl get pod hami-vgpu-pod-1 -o jsonpath='{.status.phase}')"
+          if [ "$phase1" != "Running" ]; then
+            echo "ERROR: Pod 1 already exited ($phase1) before Pod 2 started — sequential reuse is not concurrent sharing!"
+            exit 1
+          fi
+          kubectl wait --for=jsonpath='{.status.phase}'=Succeeded pod/hami-vgpu-pod-2 --timeout=120s
+          kubectl wait --for=jsonpath='{.status.phase}'=Succeeded pod/hami-vgpu-pod-1 --timeout=120s
+
+          logs1="$(kubectl logs hami-vgpu-pod-1)"
+          logs2="$(kubectl logs hami-vgpu-pod-2)"
+          echo "=== Pod 1 logs ===" && echo "$logs1"
+          echo "=== Pod 2 logs ===" && echo "$logs2"
+          echo "$logs1" | grep -q '"memoryBytes":10737418240'
+          echo "$logs2" | grep -q '"memoryBytes":21474836480'
+
+          alloc1="$(kubectl get pod hami-vgpu-pod-1 -o jsonpath='{.metadata.annotations.hami\.io/vgpu-devices-allocated}')"
+          alloc2="$(kubectl get pod hami-vgpu-pod-2 -o jsonpath='{.metadata.annotations.hami\.io/vgpu-devices-allocated}')"
+          pend1="$(kubectl get pod hami-vgpu-pod-1 -o jsonpath='{.metadata.annotations.hami\.io/vgpu-devices-to-allocate}')"
+          pend2="$(kubectl get pod hami-vgpu-pod-2 -o jsonpath='{.metadata.annotations.hami\.io/vgpu-devices-to-allocate}')"
+          echo "Pod 1 allocated: $alloc1 (pending=[$pend1])"
+          echo "Pod 2 allocated: $alloc2 (pending=[$pend2])"
+          uuid1="$(echo "$alloc1" | cut -d',' -f1)"
+          uuid2="$(echo "$alloc2" | cut -d',' -f1)"
+          if [ -z "$uuid1" ] || [ "$uuid1" != "$uuid2" ]; then
+            echo "ERROR: expected real HAMi binpack onto same GPU UUID, got uuid1=$uuid1 uuid2=$uuid2"
+            exit 1
+          fi
+          echo "$logs1" | grep -q "$uuid1"
+          echo "$logs2" | grep -q "$uuid2"
+          if [ -n "$pend1" ] || [ -n "$pend2" ]; then
+            echo "ERROR: pending hami.io/vgpu-devices-to-allocate was not consumed!"
+            exit 1
+          fi
+          NODE_NAME="$(kubectl get nodes -o jsonpath='{.items[0].metadata.name}')"
+          lock_val="$(kubectl get node "$NODE_NAME" -o jsonpath='{.metadata.annotations.hami\.io/mutex\.lock}')"
+          if [ -n "$lock_val" ]; then
+            echo "ERROR: lingering hami.io/mutex.lock remained on node: $lock_val"
+            exit 1
+          fi
+          echo "Real HAMi v2.11.1 concurrent binpack shared-GPU E2E PASSED (shared UUID=$uuid1, 10GiB+20GiB)!"
+
+      - name: Diagnostics on failure
+        if: failure()
+        run: |
+          kubectl get nodes -o yaml || true
+          kubectl -n kube-system get pods -o wide || true
+          kubectl -n kube-system logs -l app.kubernetes.io/instance=hami --all-containers=true --tail=200 || true
+          kubectl -n kmockgpu-system logs ds/kmockgpu-agent --tail=200 || true
+          kubectl describe pod hami-vgpu-pod-1 hami-vgpu-pod-2 || true
+
+  k3s-e14-e2e:
+    name: K3s Live E2E (E14 Real K3s Without NRI -> L1 Pass & L2 Fail-Closed)
+    runs-on: ubuntu-latest
+    needs: [unit-and-integration, helm-lint-and-template]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Setup Helm
+        uses: azure/setup-helm@v4
+
+      - name: Install real K3s with NRI explicitly disabled (deterministic E14 negative runtime)
+        run: |
+          # Deterministically disable NRI in K3s embedded containerd template (Codex CI P0).
+          sudo mkdir -p /var/lib/rancher/k3s/agent/etc/containerd
+          sudo tee /var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.tmpl >/dev/null <<'EOF'
+          {{ template "base" . }}
+          [plugins."io.containerd.nri.v1.nri"]
+            disable = true
+          EOF
+          sudo cp /var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.tmpl /var/lib/rancher/k3s/agent/etc/containerd/config.toml.tmpl
+          curl -sfL https://get.k3s.io | sh -s - --disable traefik
+          # Keep system k3s.yaml root-only (0600); create a runner-owned 0600 copy (Codex CI P1).
+          sudo cp /etc/rancher/k3s/k3s.yaml "${RUNNER_TEMP}/k3s.kubeconfig"
+          sudo chown "$(id -u):$(id -g)" "${RUNNER_TEMP}/k3s.kubeconfig"
+          chmod 0600 "${RUNNER_TEMP}/k3s.kubeconfig"
+          export KUBECONFIG="${RUNNER_TEMP}/k3s.kubeconfig"
+          for i in $(seq 1 30); do
+            if kubectl get nodes 2>/dev/null | grep -q " Ready"; then
+              kubectl get nodes -o wide
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1
+
+      - name: Verify E14 capability probe & fail-closed L2 rejection via kmockctl doctor
+        run: |
+          make build
+          # Verify static procfs-hook binary has no dynamic interpreter (Codex P2-01).
+          if ldd ./bin/kmockgpu-procfs-hook 2>&1 | grep -q "=>"; then
+            echo "ERROR: kmockgpu-procfs-hook must be statically linked (CGO_ENABLED=0)"
+            exit 1
+          fi
+          report="$(./bin/kmockctl doctor --json)"
+          echo "$report"
+          echo "$report" | grep -q '"runtimeKind": "k3s-containerd"'
+          echo "$report" | grep -q '"nriAvailable": false'
+          echo "$report" | grep -q '"l1Supported": true'
+          echo "$report" | grep -q '"l2Supported": false'
+          echo "$report" | grep -q '"procfsHookSupported": true'
+          # L1 profile MUST pass doctor on K3s without NRI:
+          ./bin/kmockctl doctor --profile profiles/four-vendor-l1-node.yaml
+          # L2 profile MUST fail closed with explicit CAPABILITY REJECTED diagnostic (E14):
+          set +e
+          l2_err="$(./bin/kmockctl doctor --profile profiles/nvidia-l2-mixed-ascend-l1.yaml 2>&1)"
+          l2_rc=$?
+          set -e
+          echo "L2 doctor output (rc=$l2_rc): $l2_err"
+          if [ "$l2_rc" -eq 0 ] || ! echo "$l2_err" | grep -q "CAPABILITY REJECTED"; then
+            echo "ERROR: E14 violation — expected non-zero CAPABILITY REJECTED for L2 profile on K3s without NRI!"
+            exit 1
+          fi
+          echo "E14 fail-closed L2 rejection on real K3s verified!"
+
+      - name: Build & import kmockgpu:ci into K3s embedded containerd
+        run: |
+          docker build -t kmockgpu:ci .
+          docker save kmockgpu:ci -o /tmp/kmockgpu-ci.tar
+          sudo k3s ctr images import /tmp/kmockgpu-ci.tar
+          rm -f /tmp/kmockgpu-ci.tar
+
+      - name: Deploy L1-A 4-vendor profile on real K3s & verify kubelet DP + Pod + E17 uninstall
+        run: |
+          export KUBECONFIG="${RUNNER_TEMP}/k3s.kubeconfig"
+          kubectl create namespace kmockgpu-system
+          kubectl -n kmockgpu-system create configmap kmockgpu-node-profile \
+            --from-file=profile.yaml=profiles/four-vendor-l1-node.yaml
+          helm install kmockgpu deploy/helm/kmockgpu \
+            --namespace kmockgpu-system \
+            --set image.repository=docker.io/library/kmockgpu \
+            --set image.tag=ci \
+            --set image.pullPolicy=Never \
+            --set rbac.l1bHAMiEnabled=false \
+            --set validatingAdmissionPolicy.enabled=true \
+            --wait --timeout 180s
+          kubectl -n kmockgpu-system rollout status ds/kmockgpu-agent --timeout=120s
+
+          cap_ok=false
+          for i in $(seq 1 30); do
+            cap="$(kubectl get nodes -o jsonpath='{.items[0].status.capacity}')"
+            echo "K3s attempt $i capacity: $cap"
+            if echo "$cap" | grep -q '"nvidia.com/gpu":"2"' && \
+               echo "$cap" | grep -q '"huawei.com/Ascend910B4":"2"' && \
+               echo "$cap" | grep -q '"metax-tech.com/gpu":"2"' && \
+               echo "$cap" | grep -q '"kunlunxin.com/xpu":"2"'; then
+              cap_ok=true
+              break
+            fi
+            sleep 2
+          done
+          if [ "$cap_ok" != "true" ]; then
+            echo "ERROR: timed out waiting for all 4 vendor resources on K3s node"
+            exit 1
+          fi
+
+          kubectl apply -f - <<'EOF'
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: k3s-smoke-pod
+          spec:
+            restartPolicy: Never
+            containers:
+              - name: app
+                image: busybox:1.36
+                command: ["sh", "-c", "env | grep KMOCKGPU && sleep 2"]
+                resources:
+                  limits:
+                    nvidia.com/gpu: 1
+                    kunlunxin.com/xpu: 1
+          EOF
+          kubectl wait --for=jsonpath='{.status.phase}'=Succeeded pod/k3s-smoke-pod --timeout=120s
+          kubectl logs k3s-smoke-pod
+          kubectl delete pod k3s-smoke-pod --wait=true
+
+          helm uninstall kmockgpu -n kmockgpu-system --wait
+          labels="$(kubectl get nodes -o jsonpath='{.items[0].metadata.labels}')"
+          if echo "$labels" | grep -q "kmockgpu.io/"; then
+            echo "ERROR: residual kmockgpu.io/* node labels remained after K3s uninstall"
+            exit 1
+          fi
+
+      - name: Diagnostics on failure
+        if: failure()
+        run: |
+          export KUBECONFIG="${RUNNER_TEMP}/k3s.kubeconfig"
+          kubectl get nodes -o yaml || true
+          kubectl -n kmockgpu-system get pods -o wide || true
+          kubectl -n kmockgpu-system logs ds/kmockgpu-agent --tail=200 || true
+          kubectl describe pod k3s-smoke-pod || true

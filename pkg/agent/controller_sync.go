@@ -83,12 +83,12 @@ func LoadProfileFromControllerConfigMap(ctx context.Context, cs kubernetes.Inter
 }
 
 // ReconcileNodeFaultIntents applies and clears desired faults declared in `kmockgpu-node-faults-<nodeName>`,
-// returning a confirmed NodeFaultAckDoc with real AgentEpoch, FaultID, and FaultEvent.Sequence (Codex P0-02).
+// tracking controller-owned faults separately from manual faults (Codex P1-09) and preserving original
+// FaultEvent sequences & timestamps across unchanged polls (Codex P1-08 & P2-05).
 func (a *NodeAgent) ReconcileNodeFaultIntents(ctx context.Context, doc NodeFaultDoc) (NodeFaultAckDoc, error) {
 	ackDoc := NodeFaultAckDoc{
 		NodeName:   a.cfg.NodeName,
 		AgentEpoch: a.uds.AgentEpoch(),
-		UpdatedAt:  time.Now().UTC(),
 		Acks:       make(map[string]FaultIntentAck),
 	}
 
@@ -98,16 +98,34 @@ func (a *NodeAgent) ReconcileNodeFaultIntents(ctx context.Context, doc NodeFault
 		activeNow[af.DeviceUID+"|"+string(af.Type)] = af
 	}
 
-	// 1. Inject desired faults not yet active.
+	a.mu.Lock()
+	if a.controllerFaults == nil {
+		a.controllerFaults = make(map[string]FaultIntentAck)
+	}
+	prevOwned := make(map[string]FaultIntentAck, len(a.controllerFaults))
+	for k, v := range a.controllerFaults {
+		prevOwned[k] = v
+	}
+	a.mu.Unlock()
+
+	changed := false
+	// 1. Inject desired faults not yet active (or preserve original Sequence/UpdatedAt when already active!).
 	for key, intent := range doc.Intents {
 		if af, already := activeNow[key]; already {
-			ackDoc.Acks[key] = FaultIntentAck{
-				DeviceUID:  af.DeviceUID,
-				FaultType:  af.Type,
-				AgentEpoch: a.uds.AgentEpoch(),
-				FaultID:    af.FaultID,
-				Active:     true,
-				UpdatedAt:  time.Now().UTC(),
+			if prev, ok := prevOwned[key]; ok && prev.Active && prev.FaultID == af.FaultID {
+				ackDoc.Acks[key] = prev
+			} else {
+				ack := FaultIntentAck{
+					DeviceUID:  af.DeviceUID,
+					FaultType:  af.Type,
+					AgentEpoch: a.uds.AgentEpoch(),
+					FaultID:    af.FaultID,
+					Sequence:   prev.Sequence,
+					Active:     true,
+					UpdatedAt:  time.Now().UTC(),
+				}
+				ackDoc.Acks[key] = ack
+				changed = true
 			}
 			continue
 		}
@@ -115,7 +133,7 @@ func (a *NodeAgent) ReconcileNodeFaultIntents(ctx context.Context, doc NodeFault
 		if err != nil {
 			return ackDoc, fmt.Errorf("apply fault intent %s: %w", key, err)
 		}
-		ackDoc.Acks[key] = FaultIntentAck{
+		ack := FaultIntentAck{
 			DeviceUID:  ev.DeviceUID,
 			FaultType:  ev.Type,
 			AgentEpoch: ev.AgentEpoch,
@@ -124,11 +142,19 @@ func (a *NodeAgent) ReconcileNodeFaultIntents(ctx context.Context, doc NodeFault
 			Active:     true,
 			UpdatedAt:  ev.Timestamp,
 		}
+		ackDoc.Acks[key] = ack
+		changed = true
 	}
 
-	// 2. Clear any previously controller-applied faults removed from doc.Intents.
-	for key, af := range activeNow {
-		if _, wanted := doc.Intents[key]; !wanted {
+	// 2. Clear ONLY previously controller-owned active faults removed from doc.Intents (never wiping manual faults! P1-09).
+	for key, prev := range prevOwned {
+		if !prev.Active {
+			continue
+		}
+		if _, wanted := doc.Intents[key]; wanted {
+			continue
+		}
+		if af, stillActive := activeNow[key]; stillActive {
 			ev, err := a.ClearFault(ctx, af.DeviceUID, af.Type)
 			if err != nil {
 				return ackDoc, fmt.Errorf("clear removed fault intent %s: %w", key, err)
@@ -142,7 +168,21 @@ func (a *NodeAgent) ReconcileNodeFaultIntents(ctx context.Context, doc NodeFault
 				Active:     false,
 				UpdatedAt:  ev.Timestamp,
 			}
+			changed = true
 		}
+	}
+
+	a.mu.Lock()
+	a.controllerFaults = make(map[string]FaultIntentAck, len(ackDoc.Acks))
+	for k, v := range ackDoc.Acks {
+		a.controllerFaults[k] = v
+		if v.UpdatedAt.After(ackDoc.UpdatedAt) {
+			ackDoc.UpdatedAt = v.UpdatedAt
+		}
+	}
+	a.mu.Unlock()
+	if changed && ackDoc.UpdatedAt.IsZero() {
+		ackDoc.UpdatedAt = time.Now().UTC()
 	}
 
 	return ackDoc, nil

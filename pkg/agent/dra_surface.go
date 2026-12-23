@@ -108,8 +108,16 @@ func (s *draSurface) Apply(ctx context.Context, view model.ImmutableView) error 
 			s.mu.Unlock()
 			return fmt.Errorf("create DRA plugin server %s: %w", drv, err)
 		}
-		// Seed monotonic claim generations from WAL replay (P0-13, P1-12).
+		// Seed monotonic claim generations AND reconstruct active prepared claims from WAL (P0-09, P0-13, P1-12).
 		s.seedGenerationsFromWAL(srv, drv)
+		if err := s.restorePreparedClaimsFromActiveSets(srv, drv); err != nil {
+			for _, p := range newlyStarted {
+				_ = p.Stop()
+				delete(s.plugins, p.DriverName())
+			}
+			s.mu.Unlock()
+			return fmt.Errorf("restore prepared DRA claims for %s: %w", drv, err)
+		}
 		if err := srv.Start(); err != nil {
 			for _, p := range newlyStarted {
 				_ = p.Stop()
@@ -150,6 +158,67 @@ func (s *draSurface) seedGenerationsFromWAL(srv *dra.PluginServer, driverName st
 			srv.SeedClaimGeneration(claimUID, rec.AllocationSet.Generation)
 		}
 	}
+}
+
+// restorePreparedClaimsFromActiveSets reconstructs PluginServer.prepared entries from WAL-replayed
+// active AllocationSets so Agent restart preserves idempotent NodePrepareResources & CDI renewal (Codex P0-09).
+func (s *draSurface) restorePreparedClaimsFromActiveSets(srv *dra.PluginServer, driverName string) error {
+	prefix := "dra-claim|" + driverName + "|"
+	byClaim := make(map[string][]*model.AllocationSet)
+	s.agent.mu.Lock()
+	for _, set := range s.agent.allocSets {
+		if set == nil || !strings.HasPrefix(set.PodUID, prefix) {
+			continue
+		}
+		claimUID := strings.TrimPrefix(set.PodUID, prefix)
+		cp := *set
+		cp.Entries = append([]model.AllocationEntry(nil), set.Entries...)
+		byClaim[claimUID] = append(byClaim[claimUID], &cp)
+	}
+	s.agent.mu.Unlock()
+
+	if len(byClaim) == 0 {
+		return nil
+	}
+	groupPoolByGroup := make(map[string]string)
+	for _, g := range s.agent.cfg.Profile.Spec.AcceleratorGroups {
+		if dra.GroupUsesDRA(g) && dra.GroupDriverName(g) == driverName {
+			groupPoolByGroup[g.Name] = dra.GroupPoolName(s.agent.cfg.NodeName, g)
+		}
+	}
+
+	claimUIDs := make([]string, 0, len(byClaim))
+	for cid := range byClaim {
+		claimUIDs = append(claimUIDs, cid)
+	}
+	sort.Strings(claimUIDs)
+	for _, cid := range claimUIDs {
+		sets := byClaim[cid]
+		for _, set := range sets {
+			_ = s.agent.uds.StartAllocationSurface(set)
+		}
+		if err := srv.RestorePreparedClaim(
+			cid,
+			sets,
+			func(devUID string) (model.DeviceSpec, bool) {
+				s.agent.mu.Lock()
+				defer s.agent.mu.Unlock()
+				return s.agent.findDeviceLocked(devUID)
+			},
+			func(setUID string) string {
+				return s.agent.uds.AllocationDir(setUID)
+			},
+			func(dev model.DeviceSpec) string {
+				if pool, ok := groupPoolByGroup[dev.Identity.GroupName]; ok {
+					return pool
+				}
+				return s.agent.cfg.NodeName
+			},
+		); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *draSurface) Revoke(ctx context.Context) error {

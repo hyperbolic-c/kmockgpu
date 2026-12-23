@@ -148,6 +148,7 @@ type NodeAgent struct {
 	revision         uint64
 	managedLabels    []string
 	managedAnnos     []string
+	controllerFaults map[string]FaultIntentAck // Controller-owned fault acks (preserves sequence & protects manual faults; Codex P1-08/P1-09)
 }
 
 // NewNodeAgent performs fail-closed startup validation (Profile -> Doctor -> OwnershipPlan -> Inventory -> WAL)
@@ -300,6 +301,7 @@ func NewNodeAgent(cfg Config) (*NodeAgent, error) {
 		inventories:      inventories,
 		allocSets:        make(map[string]*model.AllocationSet),
 		allocByContainer: make(map[string]string),
+		controllerFaults: make(map[string]FaultIntentAck),
 	}
 	var uidRes ledger.PodUIDResolver
 	if r, ok := cfg.ClusterStore.(ledger.PodUIDResolver); ok {
@@ -569,23 +571,20 @@ func (a *NodeAgent) handleContainerAllocate(ctx context.Context, req l1.RawAlloc
 				AllocationSetUID: resp.AllocationSetUID,
 			}, nil
 		}
-		// Primary commit: sync committed AllocationSet into NodeAgent's authoritative Ledger, FaultEngine & UDS!
-		for _, s := range coord.ActiveAllocationSets() {
-			if s.UID == resp.AllocationSetUID {
-				allocDir, cerr := a.CommitHAMiAllocationSet(ctx, s)
-				if cerr != nil {
-					return l1.ContainerAllocateResponse{}, cerr
-				}
-				return l1.ContainerAllocateResponse{
-					AllocationSetUID: s.UID,
-					Envs:             resp.Env,
-					Mounts:           map[string]string{"/run/kmockgpu/allocation": allocDir},
-				}, nil
+		// Codex P0-04: TxCoordinator already reserved FaultEngine quota, started UDS, and wrote
+		// the single WALCommitted record BEFORE releasing the node lock — no duplicate CommitHAMiAllocationSet!
+		mounts := map[string]string{}
+		if resp.MountSourceDir != "" {
+			targetDir := resp.MountTargetDir
+			if targetDir == "" {
+				targetDir = "/run/kmockgpu/allocation"
 			}
+			mounts[targetDir] = resp.MountSourceDir
 		}
 		return l1.ContainerAllocateResponse{
 			AllocationSetUID: resp.AllocationSetUID,
 			Envs:             resp.Env,
+			Mounts:           mounts,
 		}, nil
 	}
 
@@ -959,10 +958,15 @@ func (a *NodeAgent) entryAlreadyPresent(set *model.AllocationSet, resName, devID
 }
 
 func (a *NodeAgent) findDeviceLocked(devID string) (model.DeviceSpec, bool) {
-	lowerID := strings.ToLower(devID)
+	// Codex P1-02: Strip HAMi virtual slot suffix (e.g., "<uid>-vgpu-0") so virtual IDs resolve to physical cards.
+	canonicalID := devID
+	if idx := strings.LastIndex(devID, "-vgpu-"); idx > 0 {
+		canonicalID = devID[:idx]
+	}
+	lowerID := strings.ToLower(canonicalID)
 	for _, inv := range a.inventories {
 		for _, d := range inv.Devices {
-			if d.Identity.UID == devID || d.Identity.VendorUUID == devID || strings.ToLower(d.Identity.UID) == lowerID {
+			if d.Identity.UID == canonicalID || d.Identity.VendorUUID == canonicalID || strings.ToLower(d.Identity.UID) == lowerID {
 				return d, true
 			}
 		}

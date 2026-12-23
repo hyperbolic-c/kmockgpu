@@ -64,14 +64,76 @@ func (p *Plugin) BuildInventory(node model.NodeMeta, group v1alpha1.AcceleratorG
 	return vendors.BuildWholeCardInventory(node, group, idStore, DefaultDriverVersion, formatNVIDIAUUID)
 }
 
+const (
+	MaxHAMiDeviceSplit    = v1alpha1.MaxHAMiSplitCount
+	MaxHAMiVirtualDevices = 4096
+)
+
+// EffectiveHAMiDeviceSplit returns the bounded per-GPU virtual slice slot count advertised to kubelet
+// and HAMi scheduler when HAMi L1-B/C sharing is enabled on an NVIDIA group (default 10, max 64; Codex P0-05).
+func EffectiveHAMiDeviceSplit(group v1alpha1.AcceleratorGroupSpec) int32 {
+	if group.Resources.Sharing.MaxInstances > 0 {
+		if group.Resources.Sharing.MaxInstances > MaxHAMiDeviceSplit {
+			return MaxHAMiDeviceSplit
+		}
+		return int32(group.Resources.Sharing.MaxInstances)
+	}
+	return 10
+}
+
 func (p *Plugin) BuildResources(view model.ImmutableView) ([]model.ResourceSpec, error) {
 	var specs []model.ResourceSpec
 	for name, group := range p.groups {
-		if _, ok := view.Groups[name]; !ok {
+		inv, ok := view.Groups[name]
+		if !ok {
 			continue
 		}
 		resName, owned := vendors.KmockOwnedWholeCardResource(group, DefaultResourceName)
 		if !owned {
+			continue
+		}
+		if group.HAMi != nil && group.HAMi.Enabled {
+			if group.Resources.Sharing.MaxInstances < 0 || group.Resources.Sharing.MaxInstances > MaxHAMiDeviceSplit {
+				return nil, fmt.Errorf("group %q invalid sharing.maxInstances=%d (must be 0..%d)",
+					group.Name, group.Resources.Sharing.MaxInstances, MaxHAMiDeviceSplit)
+			}
+			split := int(EffectiveHAMiDeviceSplit(group))
+			presentCards := 0
+			for _, d := range inv.Devices {
+				if d.BusPresent {
+					presentCards++
+				}
+			}
+			if presentCards > 0 && presentCards > MaxHAMiVirtualDevices/split {
+				return nil, fmt.Errorf("group %q projected virtual NVIDIA device count (%d*%d) exceeds safety limit %d",
+					group.Name, presentCards, split, MaxHAMiVirtualDevices)
+			}
+			devs := make([]model.ResourceDevice, 0, presentCards*split)
+			for _, d := range inv.Devices {
+				if !d.BusPresent {
+					continue
+				}
+				var numa []int64
+				if group.Resources.Registration.IncludeTopology {
+					numa = []int64{int64(d.Identity.NUMANode)}
+				}
+				for s := range split {
+					devs = append(devs, model.ResourceDevice{
+						KubeletDevID:   fmt.Sprintf("%s-vgpu-%d", d.Identity.UID, s),
+						OwnerDeviceUID: d.Identity.UID,
+						Healthy:        d.Healthy,
+						NUMANodes:      numa,
+					})
+				}
+			}
+			specs = append(specs, model.ResourceSpec{
+				Vendor:               group.Vendor,
+				GroupName:            group.Name,
+				ResourceName:         resName,
+				Devices:              devs,
+				MaxListAndWatchBytes: group.Resources.Registration.MaxListAndWatchBytes,
+				IncludeTopology:      group.Resources.Registration.IncludeTopology,
+			})
 			continue
 		}
 		specs = append(specs, vendors.BuildWholeCardResourceSpec(view, group, resName))

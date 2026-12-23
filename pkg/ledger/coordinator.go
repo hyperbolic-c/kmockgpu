@@ -14,17 +14,22 @@ import (
 	"github.com/hyperbolic-c/kmockgpu/pkg/model"
 )
 
-// NodeLock records authoritative ownership of a HAMi node mutex lock (§4.3).
+// NodeLock records authoritative ownership of a HAMi node mutex lock (§4.3, Codex P0-01).
 type NodeLock struct {
-	NodeName       string    `json:"nodeName"`
-	PodUID         string    `json:"podUID"`
-	LockGeneration uint64    `json:"lockGeneration"`
-	AcquiredAt     time.Time `json:"acquiredAt"`
+	NodeName              string    `json:"nodeName"`
+	PodUID                string    `json:"podUID"`
+	OwnerNamespace        string    `json:"ownerNamespace,omitempty"`
+	OwnerPodName          string    `json:"ownerPodName,omitempty"`
+	RawValue              string    `json:"rawValue,omitempty"`
+	ExternalSchedulerLock bool      `json:"externalSchedulerLock,omitempty"`
+	LockGeneration        uint64    `json:"lockGeneration"`
+	AcquiredAt            time.Time `json:"acquiredAt"`
 }
 
 // PodState represents the Kubernetes API server view of a Pod used during HAMi allocation & recovery.
 type PodState struct {
 	UID             string
+	ResourceVersion string
 	Namespace       string
 	Name            string
 	NodeName        string
@@ -136,15 +141,17 @@ const (
 var ErrSimulatedCrash = errors.New("simulated agent crash")
 
 type txRecord struct {
-	TxKey                string
-	State                WALRecordType
-	AllocationSet        *model.AllocationSet
-	Lock                 NodeLock
-	ToAllocateKey        string
-	AllocatedKey         string
-	ExpectedPendingVal   string
-	ExpectedAllocatedVal string
-	ConsumeCount         int
+	TxKey                       string
+	State                       WALRecordType
+	AllocationSet               *model.AllocationSet
+	Lock                        NodeLock
+	ToAllocateKey               string
+	AllocatedKey                string
+	PrePatchPendingVal          string
+	ExpectedPendingVal          string
+	ExpectedRemainingPendingVal string
+	ExpectedAllocatedVal        string
+	ConsumeCount                int
 }
 
 // TxCoordinator implements order-independent HAMi multi-resource allocation transactions,
@@ -156,14 +163,16 @@ type TxCoordinator struct {
 	wal      *WAL
 	parser   PendingParser
 
-	txs                map[string]*txRecord            // txKey -> txRecord
-	setsByUID          map[string]*model.AllocationSet // setUID -> AllocationSet
-	revision           uint64
-	allocRoot          string
-	crashPoint         CrashPoint
-	crashHook          func(CrashPoint) // Optional hook (e.g. os.Exit / SIGKILL self in subprocess test)
-	secondaryOf        map[string]bool
-	preCommitValidator func(entries []model.AllocationEntry) ([]model.AllocationEntry, error)
+	txs                 map[string]*txRecord            // txKey -> txRecord
+	setsByUID           map[string]*model.AllocationSet // setUID -> AllocationSet
+	revision            uint64
+	allocRoot           string
+	crashPoint          CrashPoint
+	crashHook           func(CrashPoint) // Optional hook (e.g. os.Exit / SIGKILL self in subprocess test)
+	secondaryOf         map[string]bool
+	preCommitValidator  func(entries []model.AllocationEntry) ([]model.AllocationEntry, error)
+	commitSurfaceHook   func(ctx context.Context, set *model.AllocationSet) (string, error)
+	rollbackSurfaceHook func(setUID string)
 }
 
 // SetPreCommitValidator registers a hook run BEFORE Pod annotation consumption or WALCommitted (P0-07):
@@ -173,6 +182,18 @@ func (c *TxCoordinator) SetPreCommitValidator(fn func(entries []model.Allocation
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.preCommitValidator = fn
+}
+
+// SetCommitSurfaceHooks binds authoritative quota reservation & UDS surface creation directly into
+// TxCoordinator's transaction BEFORE Pod annotation consumption or WALCommitted (Codex P0-04).
+func (c *TxCoordinator) SetCommitSurfaceHooks(
+	commitFn func(ctx context.Context, set *model.AllocationSet) (string, error),
+	rollbackFn func(setUID string),
+) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.commitSurfaceHook = commitFn
+	c.rollbackSurfaceHook = rollbackFn
 }
 
 // NewTxCoordinator initializes a coordinator from a WAL file and replays prior records.
@@ -232,11 +253,13 @@ func (c *TxCoordinator) replayWAL(records []WALRecord) {
 				c.revision = cp.Revision
 			}
 		}
-		if rec.LockGeneration > 0 {
+		if rec.LockGeneration > 0 || rec.ExternalSchedulerLock {
 			tx.Lock = NodeLock{
-				NodeName:       rec.NodeName,
-				PodUID:         rec.PodUID,
-				LockGeneration: rec.LockGeneration,
+				NodeName:              rec.NodeName,
+				PodUID:                rec.PodUID,
+				LockGeneration:        rec.LockGeneration,
+				ExternalSchedulerLock: rec.ExternalSchedulerLock,
+				RawValue:              rec.ExternalLockRawValue,
 			}
 		}
 		if rec.ToAllocateKey != "" {
@@ -245,8 +268,14 @@ func (c *TxCoordinator) replayWAL(records []WALRecord) {
 		if rec.AllocatedKey != "" {
 			tx.AllocatedKey = rec.AllocatedKey
 		}
+		if rec.PrePatchPendingVal != "" {
+			tx.PrePatchPendingVal = rec.PrePatchPendingVal
+		}
 		if rec.ExpectedPendingVal != "" {
 			tx.ExpectedPendingVal = rec.ExpectedPendingVal
+		}
+		if rec.ExpectedRemainingPendingVal != "" {
+			tx.ExpectedRemainingPendingVal = rec.ExpectedRemainingPendingVal
 		}
 		if rec.ExpectedAllocatedVal != "" {
 			tx.ExpectedAllocatedVal = rec.ExpectedAllocatedVal
@@ -272,11 +301,24 @@ func (c *TxCoordinator) RecoverAfterCrash() (recovered int, rolledBack int, err 
 		switch tx.State {
 		case WALJournalPrepared:
 			// Inspect live Pod to see if external API Patch landed BEFORE crash!
+			// Codex P0-02: Upstream HAMi v2.11.1 scheduler pre-populates BOTH to-allocate AND allocated
+			// annotations on Bind(), so AllocatedKey presence alone is NOT sufficient!
+			// Require actual pending-annotation transition (ToAllocateKey changed from PrePatchPendingVal
+			// to ExpectedRemainingPendingVal) alongside ExpectedAllocatedVal presence.
 			pod, exists := c.store.GetPod(tx.Lock.PodUID)
 			externalConsumed := false
 			if exists && tx.AllocatedKey != "" && tx.ExpectedAllocatedVal != "" {
-				if strings.Contains(pod.Annotations[tx.AllocatedKey], strings.TrimSuffix(tx.ExpectedAllocatedVal, ";")) {
-					externalConsumed = true
+				hasAllocated := strings.Contains(pod.Annotations[tx.AllocatedKey], strings.TrimSuffix(tx.ExpectedAllocatedVal, ";"))
+				if hasAllocated {
+					if tx.ToAllocateKey != "" && tx.PrePatchPendingVal != "" {
+						curPending := strings.TrimSpace(pod.Annotations[tx.ToAllocateKey])
+						expRemaining := strings.TrimSpace(tx.ExpectedRemainingPendingVal)
+						if curPending != strings.TrimSpace(tx.PrePatchPendingVal) && curPending == expRemaining {
+							externalConsumed = true
+						}
+					} else {
+						externalConsumed = true
+					}
 				}
 			}
 
@@ -537,37 +579,68 @@ func (c *TxCoordinator) Allocate(_ context.Context, call AllocateCall) (Allocate
 	}
 
 	allocatedVal := c.parser.EncodeAllocated(pendingSpec)
-	// Point 1: JournalPrepared (fsynced BEFORE touching K8s annotations, recording exact expected patch for P0-08 recovery).
+	prePatchPending := strings.TrimSpace(pod.Annotations[pendingSpec.ToAllocateKey])
+	// Point 1: JournalPrepared (fsynced BEFORE touching K8s annotations, recording exact pre/post pending state for P0-02/P0-08 recovery).
 	if _, err := c.wal.Append(WALRecord{
-		Type:                 WALJournalPrepared,
-		TxKey:                txKey,
-		AllocationSet:        allocSet,
-		NodeName:             c.nodeName,
-		PodUID:               pod.UID,
-		LockGeneration:       lock.LockGeneration,
-		ToAllocateKey:        pendingSpec.ToAllocateKey,
-		AllocatedKey:         pendingSpec.AllocatedKey,
-		ExpectedPendingVal:   pendingSpec.ConsumedSegment,
-		ExpectedAllocatedVal: allocatedVal,
+		Type:                        WALJournalPrepared,
+		TxKey:                       txKey,
+		AllocationSet:               allocSet,
+		NodeName:                    c.nodeName,
+		PodUID:                      pod.UID,
+		LockGeneration:              lock.LockGeneration,
+		ExternalSchedulerLock:       lock.ExternalSchedulerLock,
+		ExternalLockRawValue:        lock.RawValue,
+		ToAllocateKey:               pendingSpec.ToAllocateKey,
+		AllocatedKey:                pendingSpec.AllocatedKey,
+		PrePatchPendingVal:          prePatchPending,
+		ExpectedPendingVal:          pendingSpec.ConsumedSegment,
+		ExpectedRemainingPendingVal: strings.TrimSpace(pendingSpec.RemainingToAllocate),
+		ExpectedAllocatedVal:        allocatedVal,
 	}); err != nil {
 		releaseLockOnErr()
 		return AllocateResponse{}, fmt.Errorf("wal prepare: %w", err)
 	}
 
 	tx := &txRecord{
-		TxKey:                txKey,
-		State:                WALJournalPrepared,
-		AllocationSet:        allocSet,
-		Lock:                 lock,
-		ToAllocateKey:        pendingSpec.ToAllocateKey,
-		AllocatedKey:         pendingSpec.AllocatedKey,
-		ExpectedPendingVal:   pendingSpec.ConsumedSegment,
-		ExpectedAllocatedVal: allocatedVal,
+		TxKey:                       txKey,
+		State:                       WALJournalPrepared,
+		AllocationSet:               allocSet,
+		Lock:                        lock,
+		ToAllocateKey:               pendingSpec.ToAllocateKey,
+		AllocatedKey:                pendingSpec.AllocatedKey,
+		PrePatchPendingVal:          prePatchPending,
+		ExpectedPendingVal:          pendingSpec.ConsumedSegment,
+		ExpectedRemainingPendingVal: strings.TrimSpace(pendingSpec.RemainingToAllocate),
+		ExpectedAllocatedVal:        allocatedVal,
 	}
 	c.txs[txKey] = tx
 
 	if err := c.maybeCrash(CrashAfterJournalPrepared); err != nil {
 		return AllocateResponse{}, err
+	}
+
+	// Codex P0-04: Reserve authoritative FaultEngine quota and start Scoped UDS surface BEFORE consuming
+	// Pod annotations or releasing the scheduler lock, rolling back cleanly if annotation patch/WAL commit fails!
+	mountSrcDir := fmt.Sprintf("%s/%s", c.allocRoot, allocSet.UID)
+	surfaceCommitted := false
+	rollbackSurfaceOnErr := func() {
+		if surfaceCommitted && c.rollbackSurfaceHook != nil {
+			c.rollbackSurfaceHook(allocSet.UID)
+			surfaceCommitted = false
+		}
+	}
+	if c.commitSurfaceHook != nil {
+		allocSet.Phase = model.AllocationPhaseRunning
+		dir, serr := c.commitSurfaceHook(context.Background(), allocSet)
+		if serr != nil {
+			allocSet.Phase = model.AllocationPhaseFailed
+			releaseLockOnErr()
+			return AllocateResponse{}, fmt.Errorf("commit authoritative HAMi surface: %w", serr)
+		}
+		if dir != "" {
+			mountSrcDir = dir
+		}
+		surfaceCommitted = true
 	}
 
 	// Point 2: Consume ONLY this container's segment from to-allocate (preserving remaining containers! P0-05)
@@ -590,6 +663,7 @@ func (c *TxCoordinator) Allocate(_ context.Context, call AllocateCall) (Allocate
 	}
 
 	if err := c.store.PatchPodAnnotations(pod.UID, setAnnos, removeAnnos); err != nil {
+		rollbackSurfaceOnErr()
 		releaseLockOnErr()
 		return AllocateResponse{}, fmt.Errorf("patch pod annotations: %w", err)
 	}
@@ -599,16 +673,19 @@ func (c *TxCoordinator) Allocate(_ context.Context, call AllocateCall) (Allocate
 	}
 
 	if _, err := c.wal.Append(WALRecord{
-		Type:                 WALAnnotationConsumed,
-		TxKey:                txKey,
-		AllocationSet:        allocSet,
-		NodeName:             c.nodeName,
-		PodUID:               pod.UID,
-		LockGeneration:       lock.LockGeneration,
-		ToAllocateKey:        pendingSpec.ToAllocateKey,
-		AllocatedKey:         pendingSpec.AllocatedKey,
-		ExpectedAllocatedVal: allocatedVal,
+		Type:                  WALAnnotationConsumed,
+		TxKey:                 txKey,
+		AllocationSet:         allocSet,
+		NodeName:              c.nodeName,
+		PodUID:                pod.UID,
+		LockGeneration:        lock.LockGeneration,
+		ExternalSchedulerLock: lock.ExternalSchedulerLock,
+		ExternalLockRawValue:  lock.RawValue,
+		ToAllocateKey:         pendingSpec.ToAllocateKey,
+		AllocatedKey:          pendingSpec.AllocatedKey,
+		ExpectedAllocatedVal:  allocatedVal,
 	}); err != nil {
+		rollbackSurfaceOnErr()
 		releaseLockOnErr()
 		return AllocateResponse{}, fmt.Errorf("wal annotation consumed: %w", err)
 	}
@@ -619,17 +696,20 @@ func (c *TxCoordinator) Allocate(_ context.Context, call AllocateCall) (Allocate
 		return AllocateResponse{}, err
 	}
 
-	// Point 3: Commit AllocationSet & release node lock verifying PodUID + LockGeneration.
+	// Point 3: Commit AllocationSet & release node lock verifying PodUID + LockGeneration (or upstream RawValue).
 	allocSet.Phase = model.AllocationPhaseBound
 	c.setsByUID[allocSet.UID] = allocSet
 	if _, err := c.wal.Append(WALRecord{
-		Type:           WALCommitted,
-		TxKey:          txKey,
-		AllocationSet:  allocSet,
-		NodeName:       c.nodeName,
-		PodUID:         pod.UID,
-		LockGeneration: lock.LockGeneration,
+		Type:                  WALCommitted,
+		TxKey:                 txKey,
+		AllocationSet:         allocSet,
+		NodeName:              c.nodeName,
+		PodUID:                pod.UID,
+		LockGeneration:        lock.LockGeneration,
+		ExternalSchedulerLock: lock.ExternalSchedulerLock,
+		ExternalLockRawValue:  lock.RawValue,
 	}); err != nil {
+		rollbackSurfaceOnErr()
 		releaseLockOnErr()
 		return AllocateResponse{}, fmt.Errorf("wal commit: %w", err)
 	}
@@ -652,7 +732,7 @@ func (c *TxCoordinator) Allocate(_ context.Context, call AllocateCall) (Allocate
 		TxKey:              txKey,
 		AllocationSetUID:   allocSet.UID,
 		IsPrimary:          true,
-		MountSourceDir:     fmt.Sprintf("%s/%s", c.allocRoot, allocSet.UID),
+		MountSourceDir:     mountSrcDir,
 		MountTargetDir:     "/run/kmockgpu/allocation",
 		Env:                envOut,
 		ConsumedAnnotation: true,
@@ -686,8 +766,16 @@ func (c *TxCoordinator) resolveTargetPodLocked(call AllocateCall) (*PodState, *P
 		return pod, spec, txKey, nil, ctrName, nil
 	}
 
-	// Kubelet AllocateRequest has no PodUID or ContainerName (P0-05):
-	// scan pending pods on this node AND resolve exact ContainerName from PodSpec limits!
+	// Kubelet AllocateRequest has no PodUID or ContainerName (P0-01 / P0-05):
+	// First check if upstream HAMi v2.11.1 holds a named node lock (<ts>,<ns>,<podName>) —
+	// when present, ONLY that exact Pod is authorized (never scanning or stealing another Pod!).
+	if lock, held := c.store.GetNodeLock(c.nodeName); held && lock.ExternalSchedulerLock && lock.OwnerNamespace != "" && lock.OwnerPodName != "" {
+		call.Namespace = lock.OwnerNamespace
+		call.PodName = lock.OwnerPodName
+	}
+
+	// Scan pending pods on this node (strictly filtered to lock owner when scheduler lock is present)
+	// AND resolve exact ContainerName from PodSpec limits!
 	candidates := c.store.ListPendingPods(c.nodeName)
 	var matched []*PodState
 	var matchedSpecs []*PendingSpec
