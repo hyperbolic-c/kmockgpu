@@ -3,6 +3,8 @@ package controller
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 
@@ -128,6 +130,17 @@ func (k *KubeStore) UpsertNodeProfileConfigMap(ctx context.Context, namespace, n
 	if err != nil {
 		return fmt.Errorf("marshal rendered profile: %w", err)
 	}
+	sum := sha256.Sum256(raw)
+	profileHash := "sha256:" + hex.EncodeToString(sum[:])
+	sourceProfile := ""
+	if prof != nil {
+		if prof.Metadata.Labels != nil && prof.Metadata.Labels["kmockgpu.io/profile"] != "" {
+			sourceProfile = prof.Metadata.Labels["kmockgpu.io/profile"]
+		} else {
+			sourceProfile = prof.Metadata.Name
+		}
+	}
+
 	cmName := NodeProfileConfigMapName(nodeName)
 	labels := map[string]string{
 		ManagedByLabelKey:    ManagedByValue,
@@ -141,14 +154,20 @@ func (k *KubeStore) UpsertNodeProfileConfigMap(ctx context.Context, namespace, n
 	if k.releaseName != "" {
 		labels[ReleaseNameLabelKey] = k.releaseName
 	}
+	annotations := map[string]string{
+		ProfileHashAnnotationKey:   profileHash,
+		SourcePoolAnnotationKey:    poolName,
+		SourceProfileAnnotationKey: sourceProfile,
+	}
 
 	existing, err := k.cs.CoreV1().ConfigMaps(namespace).Get(ctx, cmName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		cm := &corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      cmName,
-				Namespace: namespace,
-				Labels:    labels,
+				Name:        cmName,
+				Namespace:   namespace,
+				Labels:      labels,
+				Annotations: annotations,
 			},
 			Data: map[string]string{"profile.yaml": string(raw)},
 		}
@@ -165,10 +184,13 @@ func (k *KubeStore) UpsertNodeProfileConfigMap(ctx context.Context, namespace, n
 			namespace, cmName, ManagedByLabelKey, ManagedByValue)
 	}
 
-	// Skip no-op update when rendered profile & labels already match (avoids continuous write load!).
+	// Skip no-op update when rendered profile, labels & provenance annotations already match (avoids continuous write load!).
 	if existing.Data["profile.yaml"] == string(raw) &&
 		existing.Labels[NodePoolLabelKey] == poolName &&
-		existing.Labels[NodePoolUIDLabelKey] == poolUID {
+		existing.Labels[NodePoolUIDLabelKey] == poolUID &&
+		existing.Annotations[ProfileHashAnnotationKey] == profileHash &&
+		existing.Annotations[SourcePoolAnnotationKey] == poolName &&
+		existing.Annotations[SourceProfileAnnotationKey] == sourceProfile {
 		return nil
 	}
 
@@ -177,6 +199,12 @@ func (k *KubeStore) UpsertNodeProfileConfigMap(ctx context.Context, namespace, n
 	}
 	for lk, lv := range labels {
 		existing.Labels[lk] = lv
+	}
+	if existing.Annotations == nil {
+		existing.Annotations = make(map[string]string)
+	}
+	for ak, av := range annotations {
+		existing.Annotations[ak] = av
 	}
 	if existing.Data == nil {
 		existing.Data = make(map[string]string)

@@ -28,12 +28,17 @@ rules:
     resourceNames:
       - kmockgpu-agent
     verbs: ["get", "delete"]
-  {{- if .Values.controller.enabled }}
+  {{- if or .Values.controller.enabled .Values.console.enabled }}
   - apiGroups: ["apps"]
     resources:
       - deployments
     resourceNames:
+      {{- if .Values.console.enabled }}
+      - kmockgpu-console
+      {{- end }}
+      {{- if .Values.controller.enabled }}
       - kmockgpu-controller
+      {{- end }}
     verbs: ["get", "delete"]
   {{- end }}
   - apiGroups: [""]
@@ -98,6 +103,9 @@ spec:
             - "--pre-delete-drain"
             - "--namespace={{ .Release.Namespace }}"
             - "--daemonset=kmockgpu-agent"
+            {{- if .Values.console.enabled }}
+            - "--console-deployment=kmockgpu-console"
+            {{- end }}
             {{- if .Values.controller.enabled }}
             - "--controller-deployment=kmockgpu-controller"
             {{- end }}

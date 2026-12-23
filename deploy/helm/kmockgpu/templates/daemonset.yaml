@@ -31,6 +31,10 @@ spec:
     spec:
       serviceAccountName: kmockgpu-agent
       terminationGracePeriodSeconds: 30
+      {{- with .Values.agent.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       initContainers:
         - name: stage-shims
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
@@ -58,7 +62,10 @@ spec:
             - "--enable-dra={{ .Values.dra.enabled }}"
             {{- if .Values.controller.enabled }}
             - "--controller-managed=true"
+            - "--allow-idle={{ .Values.agent.allowIdle }}"
             - "--profile-namespace={{ .Release.Namespace }}"
+            - "--release-name={{ .Release.Name }}"
+            - "--status-heartbeat={{ .Values.agent.statusHeartbeatInterval }}"
             {{- else }}
             - "--profile=/etc/kmockgpu/{{ .Values.profile.fileName }}"
             {{- end }}

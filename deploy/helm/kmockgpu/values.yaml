@@ -56,6 +56,47 @@ controller:
   syncPeriod: 10s
   healthzPort: 8081
 
+# Phase 4A: Dynamic agent lifecycle (Idle standby + hot reload + node status ConfigMap reporting).
+agent:
+  allowIdle: true
+  statusHeartbeatInterval: 30s
+  nodeSelector: {}
+
+# Phase 4B/4C: Web Console & embedded React UI (enable together with controller.enabled=true).
+console:
+  enabled: false
+  replicas: 1
+  port: 8080
+  authMode: token # token | none
+  authToken: "" # Auto-generated if empty when authMode=token; or provide existingSecret
+  existingSecret: ""
+  allowPodDrain: false
+  service:
+    type: ClusterIP
+    port: 8080
+  ingress:
+    enabled: false
+    className: ""
+    annotations: {}
+    hosts:
+      - host: kmockgpu.local
+        paths:
+          - path: /
+            pathType: Prefix
+    tls: []
+
+# Reserved standalone UI Deployment toggle (default false: UI is embedded inside kmockgpu-console).
+ui:
+  standalone:
+    enabled: false
+    replicas: 1
+    image:
+      repository: ghcr.io/hyperbolic-c/kmockgpu-ui
+      tag: v0.2.0
+    service:
+      type: ClusterIP
+      port: 80
+
 managementWhitelist:
   - namespace: gpu-operator
     serviceAccount: nvidia-dcgm-exporter

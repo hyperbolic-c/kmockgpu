@@ -130,7 +130,10 @@ spec:
 {{- end }}
 {{- if .Values.controller.enabled }}
 ---
-# Dedicated ConfigMap ValidatingAdmissionPolicy confining controller-managed kmockgpu-agent writes strictly to acks.json on its own node's fault-intent ConfigMap (Codex P0-08).
+# Dedicated ConfigMap ValidatingAdmissionPolicy confining controller-managed kmockgpu-agent writes strictly to:
+#   1) UPDATE acks.json on its own kmockgpu-node-faults-<nodeName> ConfigMap (Codex P0-08)
+#   2) CREATE/UPDATE/DELETE status.json on its own kmockgpu-node-status-<nodeName> ConfigMap (Phase 4A)
+# All writes to kmockgpu-node-profile-* or kmockgpu-node-overrides-* are denied fail-closed.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -141,7 +144,7 @@ spec:
     resourceRules:
       - apiGroups: [""]
         apiVersions: ["v1"]
-        operations: ["UPDATE"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
         resources: ["configmaps"]
   matchConditions:
     - name: is-kmockgpu-agent
@@ -152,23 +155,34 @@ spec:
         size(request.userInfo.extra['authentication.kubernetes.io/node-name']) == 1
       message: "kmockgpu-agent token must carry a single bound node-name extra claim."
     - expression: >-
-        object.metadata.namespace == '{{ .Release.Namespace }}' &&
-        object.metadata.name == 'kmockgpu-node-faults-' + request.userInfo.extra['authentication.kubernetes.io/node-name'][0]
-      message: "kmockgpu-agent may only update its own kmockgpu-node-faults-<nodeName> ConfigMap."
-    - expression: >-
-        (has(object.metadata.labels) ? object.metadata.labels : {}) == (has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}) &&
-        (has(object.metadata.annotations) ? object.metadata.annotations : {}) == (has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {})
-      message: "kmockgpu-agent must not mutate ConfigMap labels or annotations."
-    - expression: >-
-        (has(object.data) ? object.data : {}).all(k,
-          k == 'acks.json' ||
-          (has(oldObject.data) && k in oldObject.data && oldObject.data[k] == object.data[k])
-        ) &&
-        (has(oldObject.data) ? oldObject.data : {}).all(k,
-          k == 'acks.json' ||
-          (has(object.data) && k in object.data && object.data[k] == oldObject.data[k])
-        )
-      message: "kmockgpu-agent may only update the acks.json data key on its own fault-intent ConfigMap (intents.json is controller-owned)."
+        request.operation == 'DELETE' ?
+          (oldObject.metadata.namespace == '{{ .Release.Namespace }}' &&
+           oldObject.metadata.name == 'kmockgpu-node-status-' + request.userInfo.extra['authentication.kubernetes.io/node-name'][0] &&
+           has(oldObject.metadata.labels) &&
+           'kmockgpu.io/managed-by' in oldObject.metadata.labels && oldObject.metadata.labels['kmockgpu.io/managed-by'] == 'kmockgpu-agent' &&
+           'kmockgpu.io/resource-kind' in oldObject.metadata.labels && oldObject.metadata.labels['kmockgpu.io/resource-kind'] == 'node-status') :
+          (object.metadata.namespace == '{{ .Release.Namespace }}' &&
+           (
+             (request.operation == 'UPDATE' &&
+              object.metadata.name == 'kmockgpu-node-faults-' + request.userInfo.extra['authentication.kubernetes.io/node-name'][0] &&
+              (has(object.metadata.labels) ? object.metadata.labels : {}) == (has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}) &&
+              (has(object.metadata.annotations) ? object.metadata.annotations : {}) == (has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}) &&
+              (has(object.data) ? object.data : {}).all(k,
+                k == 'acks.json' ||
+                (has(oldObject.data) && k in oldObject.data && oldObject.data[k] == object.data[k])
+              ) &&
+              (has(oldObject.data) ? oldObject.data : {}).all(k,
+                k == 'acks.json' ||
+                (has(object.data) && k in object.data && object.data[k] == oldObject.data[k])
+              )) ||
+             (object.metadata.name == 'kmockgpu-node-status-' + request.userInfo.extra['authentication.kubernetes.io/node-name'][0] &&
+              has(object.metadata.labels) &&
+              'kmockgpu.io/managed-by' in object.metadata.labels && object.metadata.labels['kmockgpu.io/managed-by'] == 'kmockgpu-agent' &&
+              'kmockgpu.io/resource-kind' in object.metadata.labels && object.metadata.labels['kmockgpu.io/resource-kind'] == 'node-status' &&
+              'kmockgpu.io/target-node' in object.metadata.labels && object.metadata.labels['kmockgpu.io/target-node'] == request.userInfo.extra['authentication.kubernetes.io/node-name'][0] &&
+              (has(object.data) ? object.data : {}).all(k, k == 'status.json'))
+           ))
+      message: "kmockgpu-agent may only UPDATE acks.json on kmockgpu-node-faults-<node> or manage status.json on kmockgpu-node-status-<node>."
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

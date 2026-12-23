@@ -50,7 +50,8 @@ subjects:
     namespace: {{ .Release.Namespace }}
 {{- if .Values.controller.enabled }}
 ---
-# Namespaced Role allowing kmockgpu-agent to read controller-rendered node profiles and write fault acknowledgements (Codex P0-01/P0-02).
+# Namespaced Role allowing kmockgpu-agent to read controller/console ConfigMaps, write fault acknowledgements,
+# and manage its own kmockgpu-node-status-<nodeName> ConfigMap (strictly confined by VAP; Phase 4A).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -59,7 +60,7 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: ["configmaps"]
-    verbs: ["get", "update"]
+    verbs: ["get", "list", "watch", "create", "update", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

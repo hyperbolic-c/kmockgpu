@@ -30,8 +30,13 @@ func main() {
 	var (
 		profilePath       = flag.String("profile", "", "Path to MockNodeProfile YAML file (static mode)")
 		controllerManaged = flag.Bool("controller-managed", false, "Load per-node MockNodeProfile & fault intents from kmockgpu-controller ConfigMaps (Codex P0-01/P0-02)")
-		profileNamespace  = flag.String("profile-namespace", "kmockgpu-system", "Namespace containing controller-managed profile & fault-intent ConfigMaps")
-		profileWait       = flag.Duration("profile-wait", 2*time.Minute, "Max wait duration for controller-rendered per-node ConfigMap on startup")
+		allowIdle         = flag.Bool("allow-idle", false, "Allow agent to start in Idle (0 GPU) standby and dynamically hot-reload controller ConfigMaps (Phase 4A)")
+		profileNamespace  = flag.String("profile-namespace", "kmockgpu-system", "Namespace containing controller-managed profile, fault, status & override ConfigMaps")
+		releaseName       = flag.String("release-name", "", "Optional Helm release identifier for status ConfigMap ownership fencing")
+		agentVersion      = flag.String("agent-version", "v0.2.0", "Reported kmockgpu-agent version in node status ConfigMap")
+		statusHeartbeat   = flag.Duration("status-heartbeat", 30*time.Second, "Heartbeat interval for throttled node status ConfigMap updates")
+		syncInterval      = flag.Duration("sync-interval", 3*time.Second, "Sync interval for controller-managed profile, fault & override ConfigMaps")
+		profileWait       = flag.Duration("profile-wait", 2*time.Minute, "Max wait duration for controller-rendered per-node ConfigMap on startup (when --allow-idle=false)")
 		nodeName          = flag.String("node-name", "", "Kubernetes node name (defaults to NODE_NAME env or hostname)")
 		kubeconfig        = flag.String("kubeconfig", "", "Optional kubeconfig path (defaults to in-cluster config when --cluster-mode=true)")
 		clusterMode       = flag.Bool("cluster-mode", true, "Connect to real Kubernetes API Server & kubelet Registration gRPC (set false only for standalone local dev)")
@@ -51,16 +56,17 @@ func main() {
 		mokkaDriverRoot   = flag.String("mokka-driver-root", "/var/lib/kmockgpu/mokka/driver", "Staged Mokka read-only driver root")
 		metricsAddr       = flag.String("metrics-addr", ":9400", "Unified L1 Exporter HTTP listen address")
 		uninstallTimeout  = flag.Duration("uninstall-timeout", 10*time.Second, "Bounded timeout for graceful Revoke -> Discard uninstall")
-		preDeleteDrain    = flag.Bool("pre-delete-drain", false, "Helm pre-delete hook mode: scale down controller (if enabled), delete agent DaemonSet and wait for clean uninstall")
+		preDeleteDrain    = flag.Bool("pre-delete-drain", false, "Helm pre-delete hook mode: scale down console/controller (if enabled), delete agent DaemonSet and wait for clean uninstall")
 		drainNamespace    = flag.String("namespace", "", "Namespace of the kmockgpu-agent DaemonSet (used with --pre-delete-drain)")
 		drainDaemonSet    = flag.String("daemonset", "kmockgpu-agent", "DaemonSet name to drain (used with --pre-delete-drain)")
+		drainConsole      = flag.String("console-deployment", "", "Optional console Deployment to delete BEFORE controller & agent DaemonSet (Phase 4)")
 		drainController   = flag.String("controller-deployment", "", "Optional controller Deployment to scale down BEFORE draining agent DaemonSet (Codex P2-05)")
 		drainPodSelector  = flag.String("pod-selector", "app.kubernetes.io/name=kmockgpu-agent", "Pod label selector to wait on during --pre-delete-drain")
 	)
 	flag.Parse()
 
 	if *preDeleteDrain {
-		if err := runPreDeleteDrain(context.Background(), *kubeconfig, *drainNamespace, *drainController, *drainDaemonSet, *drainPodSelector, *uninstallTimeout); err != nil {
+		if err := runPreDeleteDrain(context.Background(), *kubeconfig, *drainNamespace, *drainConsole, *drainController, *drainDaemonSet, *drainPodSelector, *uninstallTimeout); err != nil {
 			log.Fatalf("pre-delete drain failed: %v", err)
 		}
 		return
@@ -76,18 +82,14 @@ func main() {
 		h, _ := os.Hostname()
 		*nodeName = h
 	}
+	if *syncInterval <= 0 {
+		*syncInterval = 3 * time.Second
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	var (
-		prof         *v1alpha1.MockNodeProfile
-		err          error
-		clientset    kubernetes.Interface
-		kubeStore    *kube.KubeClusterStore
-		nodeAgent    *agent.NodeAgent
-		nodeAgentRef atomic.Pointer[agent.NodeAgent]
-	)
+	var clientset kubernetes.Interface
 	if *clusterMode {
 		cs, cerr := kube.NewClientset(*kubeconfig)
 		if cerr != nil {
@@ -96,6 +98,42 @@ func main() {
 		clientset = cs
 	}
 
+	draFlag := *enableDRA
+	baseCfg := agent.Config{
+		NodeName:              *nodeName,
+		RunRoot:               *runRoot,
+		StateRoot:             *stateRoot,
+		DevicePluginDir:       *dpDir,
+		KubeletSockPath:       *kubeletSock,
+		DRAPluginRoot:         *draPluginRoot,
+		DRARegDir:             *draRegDir,
+		DRAEnabled:            &draFlag,
+		CDISpecDir:            *cdiDir,
+		HardwareRoot:          *hwRoot,
+		ShimRoot:              *shimRoot,
+		MokkaDriverRoot:       *mokkaDriverRoot,
+		NodeProbe:             inject.OSNodeProbe{NRISockPath: *nriSock, KubeletSockPath: *kubeletSock},
+		RequireClusterClients: *clusterMode,
+	}
+
+	// Phase 4A: Controller-managed dynamic lifecycle mode (Idle standby + hot reload + status & overrides sync).
+	if *controllerManaged && *allowIdle {
+		if clientset == nil {
+			log.Fatal("--controller-managed=true --allow-idle=true requires --cluster-mode=true")
+		}
+		runDynamicLifecycleAgent(ctx, baseCfg, clientset, *profileNamespace, *releaseName, *agentVersion,
+			*watchPods, *podResourcesSock, *metricsAddr, *statusHeartbeat, *syncInterval, *uninstallTimeout)
+		return
+	}
+
+	// Legacy static or wait-for-profile mode (preserves 100% backward compatibility with Phase 1-3 deployments).
+	var (
+		prof         *v1alpha1.MockNodeProfile
+		err          error
+		kubeStore    *kube.KubeClusterStore
+		nodeAgent    *agent.NodeAgent
+		nodeAgentRef atomic.Pointer[agent.NodeAgent]
+	)
 	if *controllerManaged {
 		if clientset == nil {
 			log.Fatal("--controller-managed=true requires --cluster-mode=true")
@@ -111,36 +149,16 @@ func main() {
 		}
 	}
 
-	draFlag := *enableDRA
-	agentCfg := agent.Config{
-		NodeName:              *nodeName,
-		RunRoot:               *runRoot,
-		StateRoot:             *stateRoot,
-		DevicePluginDir:       *dpDir,
-		KubeletSockPath:       *kubeletSock,
-		DRAPluginRoot:         *draPluginRoot,
-		DRARegDir:             *draRegDir,
-		DRAEnabled:            &draFlag,
-		CDISpecDir:            *cdiDir,
-		HardwareRoot:          *hwRoot,
-		ShimRoot:              *shimRoot,
-		MokkaDriverRoot:       *mokkaDriverRoot,
-		Profile:               prof,
-		NodeProbe:             inject.OSNodeProbe{NRISockPath: *nriSock, KubeletSockPath: *kubeletSock},
-		RequireClusterClients: *clusterMode,
-	}
-
-	// P0-01 / P0-03 / P1-02: Wire real Kubernetes Client, Pod Informer, Node Metadata Client,
-	// external plugin discovery, DRA ResourceSlice/Claim stores, and real kubelet v1beta1 gRPC RegistrationClient!
+	baseCfg.Profile = prof
 	if *clusterMode {
-		agentCfg.MetadataClient = kube.NewNodeMetadataClient(clientset)
-		agentCfg.Registrar = &l1.GRPCKubeletRegistrar{KubeletSockPath: *kubeletSock}
+		baseCfg.MetadataClient = kube.NewNodeMetadataClient(clientset)
+		baseCfg.Registrar = &l1.GRPCKubeletRegistrar{KubeletSockPath: *kubeletSock}
 		sliceStore := dra.NewKubeSliceStore(clientset)
 		if nodeObj, nerr := clientset.CoreV1().Nodes().Get(ctx, *nodeName, metav1.GetOptions{}); nerr == nil {
 			sliceStore.SetNodeUID(nodeObj.UID)
 		}
-		agentCfg.DRASliceStore = sliceStore
-		agentCfg.DRAClaimStore = dra.NewKubeClaimStore(clientset)
+		baseCfg.DRASliceStore = sliceStore
+		baseCfg.DRAClaimStore = dra.NewKubeClaimStore(clientset)
 
 		kmockOwned := make(map[string]bool)
 		for _, g := range prof.Spec.AcceleratorGroups {
@@ -150,9 +168,8 @@ func main() {
 				}
 			}
 		}
-		agentCfg.ObservedExternal = kube.DiscoverExternalPlugins(ctx, *dpDir, clientset, *nodeName, kmockOwned)
+		baseCfg.ObservedExternal = kube.DiscoverExternalPlugins(ctx, *dpDir, clientset, *nodeName, kmockOwned)
 
-		// Start Pod Informer ONLY when --watch-pods=true or a group enables HAMi L1-B (§6.1 least-privilege RBAC).
 		needPods := *watchPods
 		for _, g := range prof.Spec.AcceleratorGroups {
 			if g.HAMi != nil && g.HAMi.Enabled {
@@ -171,11 +188,11 @@ func main() {
 			if err := kubeStore.Start(ctx); err != nil {
 				log.Fatalf("sync pod informer cache: %v", err)
 			}
-			agentCfg.ClusterStore = kubeStore
+			baseCfg.ClusterStore = kubeStore
 		}
 	}
 
-	nodeAgent, err = agent.NewNodeAgent(agentCfg)
+	nodeAgent, err = agent.NewNodeAgent(baseCfg)
 	if err != nil {
 		log.Fatalf("initialize kmockgpu-agent: %v", err)
 	}
@@ -192,7 +209,6 @@ func main() {
 
 	go nodeAgent.DevicePluginManager().WatchKubeletRestart(ctx, 500*time.Millisecond)
 
-	// P0-05: Periodic Ticket TTL reaper prevents permanent quota leaks when a kubelet Allocate() never binds!
 	go func() {
 		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()
@@ -208,38 +224,10 @@ func main() {
 		}
 	}()
 
-	// P0-01 / P0-05: Production PodResources v1 -> MultiSourceAllocWatch + Ticket reconciliation loop!
 	if *clusterMode && *podResourcesSock != "" {
-		go func() {
-			prClient := &kube.PodResourcesClient{SockPath: *podResourcesSock, Timeout: 3 * time.Second}
-			ticker := time.NewTicker(5 * time.Second)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case <-ticker.C:
-					if _, err := os.Stat(*podResourcesSock); err != nil {
-						continue
-					}
-					obs, err := prClient.ListObservations(ctx)
-					if err != nil {
-						continue
-					}
-					if aw := nodeAgent.AllocWatch(); aw != nil {
-						aw.IngestPodResources(obs)
-						for _, set := range aw.MergedSnapshot() {
-							for _, ent := range set.Entries {
-								_, _ = nodeAgent.BindTicketByDevices(ctx, set.PodUID, set.Namespace, set.PodName, set.ContainerName, ent.ResourceName, []string{ent.DeviceUID})
-							}
-						}
-					}
-				}
-			}
-		}()
+		go pollPodResourcesLoop(ctx, *podResourcesSock, func() *agent.NodeAgent { return nodeAgentRef.Load() })
 	}
 
-	// P1-06 / P0-01: Periodically renew active UDS snapshots AND signed CDI specs before TTL expiry!
 	go func() {
 		ticker := time.NewTicker(10 * time.Second)
 		defer ticker.Stop()
@@ -248,35 +236,13 @@ func main() {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				view := nodeAgent.CurrentView()
-				hmap := make(map[string]state.DeviceHealthSnapshot, len(view.DevicesByUID))
-				for uid, d := range view.DevicesByUID {
-					hmap[uid] = state.DeviceHealthSnapshot{
-						Healthy:              d.Healthy,
-						BusPresent:           d.BusPresent,
-						DriverInitFailed:     d.DriverInitFailed,
-						FaultCodes:           append([]string(nil), d.ActiveFaultCodes...),
-						Model:                d.Model,
-						PhysicalCardID:       d.Identity.PhysicalCardID,
-						CardLocalID:          d.Identity.CardLocalID,
-						LogicalIndex:         d.Identity.LogicalIndex,
-						AllocatedMemoryBytes: d.AllocatedMemoryBytes,
-						TemperatureMilliC:    d.TemperatureMilliC,
-						PowerUsageMilliWatts: d.PowerUsageMilliWatts,
-					}
-				}
-				nodeAgent.UDSServer().RenewActiveSnapshots(hmap)
-				if rerr := nodeAgent.RenewCDISpecs(); rerr != nil {
-					log.Printf("WARNING: renew CDI specs failed: %v", rerr)
-				}
-				// P1-12: Periodically renew active DRA claim CDI specs before TTL expiry!
-				if rerr := nodeAgent.RenewDRAClaimCDISpecs(time.Now().UTC()); rerr != nil {
-					log.Printf("WARNING: renew DRA claim CDI specs failed: %v", rerr)
-				}
-				// P0-02: Reconcile controller-dispatched fault-intent ConfigMaps & write real acknowledgements!
+				renewActiveAgentSurfaces(nodeAgent)
 				if *controllerManaged && clientset != nil {
 					if ferr := nodeAgent.SyncFaultIntentsFromConfigMap(ctx, clientset, *profileNamespace); ferr != nil {
 						log.Printf("WARNING: sync controller fault intents failed: %v", ferr)
+					}
+					if oerr := nodeAgent.SyncOverridesFromConfigMap(ctx, clientset, *profileNamespace); oerr != nil {
+						log.Printf("WARNING: sync console overrides failed: %v", oerr)
 					}
 				}
 			}
@@ -305,7 +271,6 @@ func main() {
 
 	<-ctx.Done()
 	log.Println("kmockgpu-agent shutting down: executing graceful Revoke -> Discard...")
-	// P2-02: Isolate HTTP shutdown timeout (2s) from graceful Uninstall timeout so HTTP requests cannot starve cleanup!
 	httpCtx, httpCancel := context.WithTimeout(context.Background(), 2*time.Second)
 	_ = srv.Shutdown(httpCtx)
 	httpCancel()
@@ -323,10 +288,235 @@ func main() {
 	log.Println("kmockgpu-agent cleanly uninstalled.")
 }
 
+func runDynamicLifecycleAgent(
+	ctx context.Context,
+	baseCfg agent.Config,
+	clientset kubernetes.Interface,
+	namespace, releaseName, agentVersion string,
+	watchPods bool,
+	podResourcesSock, metricsAddr string,
+	statusHeartbeat, syncInterval, uninstallTimeout time.Duration,
+) {
+	baseCfg.MetadataClient = kube.NewNodeMetadataClient(clientset)
+	baseCfg.Registrar = &l1.GRPCKubeletRegistrar{KubeletSockPath: baseCfg.KubeletSockPath}
+	sliceStore := dra.NewKubeSliceStore(clientset)
+	if nodeObj, nerr := clientset.CoreV1().Nodes().Get(ctx, baseCfg.NodeName, metav1.GetOptions{}); nerr == nil {
+		sliceStore.SetNodeUID(nodeObj.UID)
+	}
+	baseCfg.DRASliceStore = sliceStore
+	baseCfg.DRAClaimStore = dra.NewKubeClaimStore(clientset)
+	baseCfg.ObservedExternal = kube.DiscoverExternalPlugins(ctx, baseCfg.DevicePluginDir, clientset, baseCfg.NodeName, nil)
+
+	var lmRef atomic.Pointer[agent.LifecycleManager]
+	if watchPods {
+		kubeStore := kube.NewKubeClusterStore(clientset, baseCfg.NodeName, func(podUID string) {
+			lm := lmRef.Load()
+			if lm == nil {
+				return
+			}
+			if na := lm.ActiveAgent(); na != nil {
+				if rerr := na.ReleasePod(podUID); rerr != nil {
+					log.Printf("release deleted pod %s error: %v", podUID, rerr)
+				}
+			}
+			if uerr := lm.OnPodReleased(ctx); uerr != nil {
+				log.Printf("post-release unblock reconcile error: %v", uerr)
+			}
+		})
+		if err := kubeStore.Start(ctx); err != nil {
+			log.Fatalf("sync pod informer cache: %v", err)
+		}
+		baseCfg.ClusterStore = kubeStore
+	}
+
+	reporter := agent.NewStatusReporter(clientset, namespace, baseCfg.NodeName, releaseName, statusHeartbeat)
+	lm, err := agent.NewLifecycleManager(baseCfg, agent.LifecycleOptions{
+		AllowIdle:        true,
+		StatusReporter:   reporter,
+		AgentVersion:     agentVersion,
+		UninstallTimeout: uninstallTimeout,
+		StartAdminSock:   true,
+	})
+	if err != nil {
+		log.Fatalf("initialize dynamic LifecycleManager: %v", err)
+	}
+	lmRef.Store(lm)
+
+	// Initial sync (succeeds cleanly into Idle if no profile exists yet).
+	if serr := lm.SyncProfileFromKube(ctx, clientset, namespace); serr != nil {
+		log.Printf("WARNING: initial profile sync on node %s: %v", baseCfg.NodeName, serr)
+	}
+	if na := lm.ActiveAgent(); na != nil {
+		_ = na.SyncFaultIntentsFromConfigMap(ctx, clientset, namespace)
+		_ = na.SyncOverridesFromConfigMap(ctx, clientset, namespace)
+	}
+	if rerr := lm.ReportStatus(ctx, true); rerr != nil {
+		log.Printf("WARNING: initial node status report failed: %v", rerr)
+	}
+
+	// Start HTTP /metrics + /healthz + /readyz server.
+	mux := http.NewServeMux()
+	mux.HandleFunc("/metrics", lm.ServeMetrics)
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprintln(w, "ok")
+	})
+	mux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprintf(w, "ready (phase=%s)\n", lm.Phase())
+	})
+	srv := &http.Server{
+		Addr:              metricsAddr,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	go func() {
+		log.Printf("kmockgpu-agent (dynamic lifecycle) listening on %s (node=%s, phase=%s, ns=%s)",
+			metricsAddr, baseCfg.NodeName, lm.Phase(), namespace)
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Printf("metrics server error: %v", err)
+		}
+	}()
+
+	if podResourcesSock != "" {
+		go pollPodResourcesLoop(ctx, podResourcesSock, func() *agent.NodeAgent { return lm.ActiveAgent() })
+	}
+
+	// Ticket reaper loop.
+	go func() {
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if na := lm.ActiveAgent(); na != nil {
+					if reaped := na.ReapExpiredTickets(time.Now().UTC()); reaped > 0 {
+						log.Printf("reaped %d expired AllocationTicket(s)", reaped)
+						_ = lm.OnPodReleased(ctx)
+					}
+				}
+			}
+		}
+	}()
+
+	// Snapshot/CDI/DRA renewal loop.
+	go func() {
+		ticker := time.NewTicker(10 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if na := lm.ActiveAgent(); na != nil {
+					renewActiveAgentSurfaces(na)
+				}
+			}
+		}
+	}()
+
+	// Main dynamic controller sync loop (Profile + Faults + Overrides + Throttled Status Report).
+	syncTicker := time.NewTicker(syncInterval)
+	defer syncTicker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			log.Println("kmockgpu-agent (dynamic) shutting down: executing graceful Revoke -> Discard...")
+			httpCtx, httpCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = srv.Shutdown(httpCtx)
+			httpCancel()
+
+			uninstCtx, cancel := context.WithTimeout(context.Background(), uninstallTimeout)
+			defer cancel()
+			if err := lm.Shutdown(uninstCtx); err != nil {
+				log.Fatalf("graceful dynamic shutdown completed with error: %v", err)
+			}
+			log.Println("kmockgpu-agent cleanly uninstalled.")
+			return
+		case <-syncTicker.C:
+			if err := lm.SyncProfileFromKube(ctx, clientset, namespace); err != nil {
+				log.Printf("WARNING: sync profile ConfigMap failed: %v", err)
+			}
+			if na := lm.ActiveAgent(); na != nil {
+				if ferr := na.SyncFaultIntentsFromConfigMap(ctx, clientset, namespace); ferr != nil {
+					log.Printf("WARNING: sync controller fault intents failed: %v", ferr)
+				}
+				if oerr := na.SyncOverridesFromConfigMap(ctx, clientset, namespace); oerr != nil {
+					log.Printf("WARNING: sync console overrides failed: %v", oerr)
+				}
+			}
+			if rerr := lm.ReportStatus(ctx, false); rerr != nil {
+				log.Printf("WARNING: node status report failed: %v", rerr)
+			}
+		}
+	}
+}
+
+func pollPodResourcesLoop(ctx context.Context, podResourcesSock string, getAgent func() *agent.NodeAgent) {
+	prClient := &kube.PodResourcesClient{SockPath: podResourcesSock, Timeout: 3 * time.Second}
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			na := getAgent()
+			if na == nil {
+				continue
+			}
+			if _, err := os.Stat(podResourcesSock); err != nil {
+				continue
+			}
+			obs, err := prClient.ListObservations(ctx)
+			if err != nil {
+				continue
+			}
+			if aw := na.AllocWatch(); aw != nil {
+				aw.IngestPodResources(obs)
+				for _, set := range aw.MergedSnapshot() {
+					for _, ent := range set.Entries {
+						_, _ = na.BindTicketByDevices(ctx, set.PodUID, set.Namespace, set.PodName, set.ContainerName, ent.ResourceName, []string{ent.DeviceUID})
+					}
+				}
+			}
+		}
+	}
+}
+
+func renewActiveAgentSurfaces(nodeAgent *agent.NodeAgent) {
+	view := nodeAgent.CurrentView()
+	hmap := make(map[string]state.DeviceHealthSnapshot, len(view.DevicesByUID))
+	for uid, d := range view.DevicesByUID {
+		hmap[uid] = state.DeviceHealthSnapshot{
+			Healthy:              d.Healthy,
+			BusPresent:           d.BusPresent,
+			DriverInitFailed:     d.DriverInitFailed,
+			FaultCodes:           append([]string(nil), d.ActiveFaultCodes...),
+			Model:                d.Model,
+			PhysicalCardID:       d.Identity.PhysicalCardID,
+			CardLocalID:          d.Identity.CardLocalID,
+			LogicalIndex:         d.Identity.LogicalIndex,
+			AllocatedMemoryBytes: d.AllocatedMemoryBytes,
+			TemperatureMilliC:    d.TemperatureMilliC,
+			PowerUsageMilliWatts: d.PowerUsageMilliWatts,
+		}
+	}
+	nodeAgent.UDSServer().RenewActiveSnapshots(hmap)
+	if rerr := nodeAgent.RenewCDISpecs(); rerr != nil {
+		log.Printf("WARNING: renew CDI specs failed: %v", rerr)
+	}
+	if rerr := nodeAgent.RenewDRAClaimCDISpecs(time.Now().UTC()); rerr != nil {
+		log.Printf("WARNING: renew DRA claim CDI specs failed: %v", rerr)
+	}
+}
+
 // runPreDeleteDrain runs inside a Helm pre-delete hook BEFORE Helm tears down RBAC & VAP (E17, P2-02, P2-03, P2-05):
-// scales down controller Deployment first (if configured), then deletes DaemonSet with UID precondition,
-// waits for all agent Pods to terminate, and detects non-zero/crashed agent exits!
-func runPreDeleteDrain(ctx context.Context, kubeconfig, namespace, controllerDeploy, daemonSetName, podSelector string, timeout time.Duration) error {
+// deletes console Deployment first (if configured), then controller Deployment (if configured), then deletes
+// DaemonSet with UID precondition, waits for all agent Pods to terminate, and detects non-zero exits!
+func runPreDeleteDrain(ctx context.Context, kubeconfig, namespace, consoleDeploy, controllerDeploy, daemonSetName, podSelector string, timeout time.Duration) error {
 	if namespace == "" {
 		return errors.New("--namespace is required for --pre-delete-drain")
 	}
@@ -339,6 +529,14 @@ func runPreDeleteDrain(ctx context.Context, kubeconfig, namespace, controllerDep
 	}
 	drainCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+
+	// Phase 4: Delete Console Deployment first so no new CRDs/overrides are created during uninstall.
+	if consoleDeploy != "" {
+		if err := cs.AppsV1().Deployments(namespace).Delete(drainCtx, consoleDeploy, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("delete console deployment %s/%s: %w", namespace, consoleDeploy, err)
+		}
+		log.Printf("pre-delete drain: deleted console deployment %s/%s", namespace, consoleDeploy)
+	}
 
 	// P2-05: Quiesce & delete controller Deployment BEFORE draining agent DaemonSet so controller cannot
 	// recreate ConfigMaps or fault intents while agents are shutting down!

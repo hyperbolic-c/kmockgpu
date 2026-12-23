@@ -148,7 +148,8 @@ type NodeAgent struct {
 	revision         uint64
 	managedLabels    []string
 	managedAnnos     []string
-	controllerFaults map[string]FaultIntentAck // Controller-owned fault acks (preserves sequence & protects manual faults; Codex P1-08/P1-09)
+	controllerFaults map[string]FaultIntentAck                // Controller-owned fault acks (preserves sequence & protects manual faults; Codex P1-08/P1-09)
+	consoleOverrides map[string]state.DeviceTelemetryOverride // Console-owned overrides (protects manual kmockctl overrides; Phase 4A)
 }
 
 // NewNodeAgent performs fail-closed startup validation (Profile -> Doctor -> OwnershipPlan -> Inventory -> WAL)

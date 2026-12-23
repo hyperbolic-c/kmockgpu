@@ -15,20 +15,39 @@ import (
 )
 
 const (
-	FaultIntentDataKey   = "intents.json"
-	FaultAckDataKey      = "acks.json"
-	FaultIntentKindLabel = "kmockgpu.io/resource-kind"
-	FaultIntentKindValue = "fault-intents"
-	ProfileKindValue     = "node-profile"
-	CheckpointConfigMap  = "kmockgpu-controller-checkpoint"
-	ReleaseNameLabelKey  = "kmockgpu.io/release"
-	NodePoolUIDLabelKey  = "kmockgpu.io/node-pool-uid"
+	FaultIntentDataKey         = "intents.json"
+	FaultAckDataKey            = "acks.json"
+	FaultIntentKindLabel       = "kmockgpu.io/resource-kind"
+	FaultIntentKindValue       = "fault-intents"
+	ProfileKindValue           = "node-profile"
+	NodeStatusKindValue        = "node-status"
+	NodeOverridesKindValue     = "node-overrides"
+	NodeStatusDataKey          = "status.json"
+	NodeOverridesDataKey       = "overrides.json"
+	CheckpointConfigMap        = "kmockgpu-controller-checkpoint"
+	ReleaseNameLabelKey        = "kmockgpu.io/release"
+	NodePoolUIDLabelKey        = "kmockgpu.io/node-pool-uid"
+	ProfileHashAnnotationKey   = "kmockgpu.io/profile-hash"
+	SourcePoolAnnotationKey    = "kmockgpu.io/source-pool"
+	SourceProfileAnnotationKey = "kmockgpu.io/source-profile"
 )
 
 // NodeFaultConfigMapName returns the deterministic namespaced ConfigMap storing desired fault intents
 // and agent acknowledgements for nodeName (Codex P0-02: replaces single-value Node annotation!).
 func NodeFaultConfigMapName(nodeName string) string {
 	return fmt.Sprintf("kmockgpu-node-faults-%s", nodeName)
+}
+
+// NodeStatusConfigMapName returns the deterministic namespaced ConfigMap where kmockgpu-agent reports
+// live node capabilities, phase, devices, allocations, and blocking reasons (Phase 4A).
+func NodeStatusConfigMapName(nodeName string) string {
+	return fmt.Sprintf("kmockgpu-node-status-%s", nodeName)
+}
+
+// NodeOverridesConfigMapName returns the deterministic namespaced ConfigMap where kmockgpu-console
+// declares per-device telemetry overrides for nodeName (Phase 4A).
+func NodeOverridesConfigMapName(nodeName string) string {
+	return fmt.Sprintf("kmockgpu-node-overrides-%s", nodeName)
 }
 
 // FaultIntentEntry represents one desired fault on a specific device owned by one or more policies.
