@@ -66,4 +66,4 @@ fmt:
 	gofmt -w ./api ./cmd ./pkg ./tests
 
 clean:
-	rm -rf bin dist coverage.txt web/dist pkg/console/ui/dist
+	rm -rf bin dist coverage.txt web/dist web/dist-mock pkg/console/ui/dist

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Alert,
@@ -63,6 +63,12 @@ export function NodesPage({ allowPodDrain }: { allowPodDrain: boolean }) {
   ]);
   const [preflight, setPreflight] = useState<PreflightResult | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const dryRunSeqRef = useRef(0);
+
+  const clearPreflight = () => {
+    dryRunSeqRef.current++;
+    setPreflight(null);
+  };
 
   // Quick Fault & Override modals
   const [faultTarget, setFaultTarget] = useState<{ node: string; dev: DeviceStatusSnapshot } | null>(null);
@@ -97,14 +103,21 @@ export function NodesPage({ allowPodDrain }: { allowPodDrain: boolean }) {
 
   const handleDryRun = async () => {
     if (!configNode) return;
+    const seq = ++dryRunSeqRef.current;
     setSubmitting(true);
     try {
       const res = await api.dryRunNodeGPUConfig(configNode.name, buildPayload());
-      setPreflight(res);
+      if (dryRunSeqRef.current === seq) {
+        setPreflight(res);
+      }
     } catch (err) {
-      message.error(err instanceof Error ? err.message : '预检失败');
+      if (dryRunSeqRef.current === seq) {
+        message.error(err instanceof Error ? err.message : '预检失败');
+      }
     } finally {
-      setSubmitting(false);
+      if (dryRunSeqRef.current === seq) {
+        setSubmitting(false);
+      }
     }
   };
 
@@ -278,7 +291,7 @@ export function NodesPage({ allowPodDrain }: { allowPodDrain: boolean }) {
                         <span>
                           {g.count}× {g.model}
                         </span>
-                        <Tag>{g.fidelity.toUpperCase()}</Tag>
+                        <Tag>{(g.fidelity ?? 'l1').toUpperCase()}</Tag>
                         {g.hamiEnabled && <Tag color="orange">HAMi</Tag>}
                         {g.draEnabled && <Tag color="cyan">DRA</Tag>}
                       </Space>
@@ -548,7 +561,7 @@ export function NodesPage({ allowPodDrain }: { allowPodDrain: boolean }) {
             value={configMode}
             onChange={(e) => {
               setConfigMode(e.target.value);
-              setPreflight(null);
+              clearPreflight();
             }}
             optionType="button"
             buttonStyle="solid"
@@ -564,7 +577,7 @@ export function NodesPage({ allowPodDrain }: { allowPodDrain: boolean }) {
               value={selectedProfileRef || undefined}
               onChange={(v) => {
                 setSelectedProfileRef(v);
-                setPreflight(null);
+                clearPreflight();
               }}
               options={(profilesQuery.data ?? []).map((p) => ({
                 value: p.metadata.name,
@@ -585,7 +598,7 @@ export function NodesPage({ allowPodDrain }: { allowPodDrain: boolean }) {
                         danger
                         onClick={() => {
                           setGroups(groups.filter((_, i) => i !== idx));
-                          setPreflight(null);
+                          clearPreflight();
                         }}
                       >
                         移除
@@ -601,7 +614,7 @@ export function NodesPage({ allowPodDrain }: { allowPodDrain: boolean }) {
                         const next = [...groups];
                         next[idx] = { ...next[idx], presetID };
                         setGroups(next);
-                        setPreflight(null);
+                        clearPreflight();
                       }}
                       options={(presetsQuery.data ?? []).map((p) => ({
                         value: p.id,
@@ -618,7 +631,7 @@ export function NodesPage({ allowPodDrain }: { allowPodDrain: boolean }) {
                           const next = [...groups];
                           next[idx] = { ...next[idx], count: Number(v || 1) };
                           setGroups(next);
-                          setPreflight(null);
+                          clearPreflight();
                         }}
                       />
                       <span>调度模式：</span>
@@ -629,7 +642,7 @@ export function NodesPage({ allowPodDrain }: { allowPodDrain: boolean }) {
                           const next = [...groups];
                           next[idx] = { ...next[idx], mode };
                           setGroups(next);
-                          setPreflight(null);
+                          clearPreflight();
                         }}
                         options={[
                           { value: 'whole-card', label: '整卡 (DP L1-A)' },
@@ -645,7 +658,7 @@ export function NodesPage({ allowPodDrain }: { allowPodDrain: boolean }) {
                           const next = [...groups];
                           next[idx] = { ...next[idx], fidelity };
                           setGroups(next);
-                          setPreflight(null);
+                          clearPreflight();
                         }}
                         options={[
                           { value: 'l1', label: 'L1 (默认)' },
@@ -669,7 +682,7 @@ export function NodesPage({ allowPodDrain }: { allowPodDrain: boolean }) {
                     ...groups,
                     { presetID: 'ascend-910b4-32g', count: 2, mode: 'whole-card', fidelity: 'l1' },
                   ]);
-                  setPreflight(null);
+                  clearPreflight();
                 }}
               >
                 添加异构加速卡组（支持同节点多厂商混部）

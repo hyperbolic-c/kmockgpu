@@ -15,62 +15,102 @@ import type {
   UIConfig,
 } from '../types/api';
 
-const MOCK_BUILD_ENABLED = import.meta.env.VITE_MOCK_PREVIEW === 'true';
-const DEV_MOCK_CAPABLE = import.meta.env.DEV;
 const DEV_MOCK_STORAGE_KEY = 'kmockgpu_dev_mock_preview';
 
-export function isMockPreviewCapable(): boolean {
-  return MOCK_BUILD_ENABLED || DEV_MOCK_CAPABLE;
-}
-
-export function isMockPreviewEnabled(): boolean {
-  if (MOCK_BUILD_ENABLED) {
-    return true;
+function resolveInitialTransport(): 'mock' | 'real' {
+  if (!__KMOCKGPU_MOCK_CAPABLE__) {
+    return 'real';
   }
-  if (!DEV_MOCK_CAPABLE) {
-    return false;
+  if (__KMOCKGPU_MOCK_DEFAULT__) {
+    return 'mock';
   }
   if (typeof window !== 'undefined') {
     const q = new URLSearchParams(window.location.search).get('mock');
-    if (q === '1' || q === 'true') return true;
-    if (q === '0' || q === 'false') return false;
+    if (q === '1' || q === 'true') {
+      try {
+        window.sessionStorage.setItem(DEV_MOCK_STORAGE_KEY, '1');
+      } catch {
+        // ignore storage errors
+      }
+      return 'mock';
+    }
+    if (q === '0' || q === 'false') {
+      try {
+        window.sessionStorage.removeItem(DEV_MOCK_STORAGE_KEY);
+      } catch {
+        // ignore storage errors
+      }
+      return 'real';
+    }
     try {
-      return window.sessionStorage.getItem(DEV_MOCK_STORAGE_KEY) === '1';
+      return window.sessionStorage.getItem(DEV_MOCK_STORAGE_KEY) === '1' ? 'mock' : 'real';
     } catch {
-      return false;
+      return 'real';
     }
   }
-  return false;
+  return 'real';
 }
 
-export function setDevMockPreviewEnabled(enabled: boolean): void {
-  if (!DEV_MOCK_CAPABLE || typeof window === 'undefined') return;
-  try {
-    if (enabled) {
-      window.sessionStorage.setItem(DEV_MOCK_STORAGE_KEY, '1');
-    } else {
-      window.sessionStorage.removeItem(DEV_MOCK_STORAGE_KEY);
-    }
-  } catch {
-    // ignore storage errors in restricted environments
+let activeTransport: 'mock' | 'real' = resolveInitialTransport();
+
+export function isMockPreviewCapable(): boolean {
+  return __KMOCKGPU_MOCK_CAPABLE__;
+}
+
+export function isMockPreviewDefaultBuild(): boolean {
+  return __KMOCKGPU_MOCK_DEFAULT__;
+}
+
+export function isMockPreviewEnabled(): boolean {
+  if (!__KMOCKGPU_MOCK_CAPABLE__) {
+    return false;
   }
+  return activeTransport === 'mock';
+}
+
+export function setDevMockPreviewEnabled(enabled: boolean): boolean {
+  if (!__KMOCKGPU_MOCK_CAPABLE__ || __KMOCKGPU_MOCK_DEFAULT__) {
+    return isMockPreviewEnabled();
+  }
+  activeTransport = enabled ? 'mock' : 'real';
+  if (typeof window !== 'undefined') {
+    try {
+      if (enabled) {
+        window.sessionStorage.setItem(DEV_MOCK_STORAGE_KEY, '1');
+      } else {
+        window.sessionStorage.removeItem(DEV_MOCK_STORAGE_KEY);
+      }
+    } catch {
+      // ignore storage errors
+    }
+    try {
+      const url = new URL(window.location.href);
+      if (url.searchParams.has('mock')) {
+        url.searchParams.delete('mock');
+        window.history.replaceState(null, '', url.pathname + url.search + url.hash);
+      }
+    } catch {
+      // ignore history errors
+    }
+  }
+  return activeTransport === 'mock';
+}
+
+export function reevaluateTransportForTest(): 'mock' | 'real' {
+  if (!__KMOCKGPU_MOCK_CAPABLE__) return 'real';
+  activeTransport = resolveInitialTransport();
+  return activeTransport;
 }
 
 export async function resetMockPreviewData(): Promise<void> {
-  if (
-    (import.meta.env.VITE_MOCK_PREVIEW === 'true' || import.meta.env.DEV) &&
-    isMockPreviewEnabled()
-  ) {
+  if (__KMOCKGPU_MOCK_CAPABLE__ && activeTransport === 'mock') {
     const mod = await import('../mock/mockServer');
     mod.resetMockState();
   }
 }
 
 export async function toggleMockPreviewAuthMode(mode: 'token' | 'none'): Promise<void> {
-  if (
-    (import.meta.env.VITE_MOCK_PREVIEW === 'true' || import.meta.env.DEV) &&
-    isMockPreviewEnabled()
-  ) {
+  if (__KMOCKGPU_MOCK_CAPABLE__ && activeTransport === 'mock') {
     const mod = await import('../mock/mockServer');
     mod.setMockAuthMode(mode);
   }
@@ -96,10 +136,7 @@ export class APIError extends Error {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  if (
-    (import.meta.env.VITE_MOCK_PREVIEW === 'true' || import.meta.env.DEV) &&
-    isMockPreviewEnabled()
-  ) {
+  if (__KMOCKGPU_MOCK_CAPABLE__ && activeTransport === 'mock') {
     const mod = await import('../mock/mockServer');
     try {
       return await mod.handleMockRequest<T>(path, init);
@@ -279,7 +316,11 @@ export function formatBytes(bytes: number): string {
   return `${val >= 100 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`;
 }
 
-export function useEventStream(enabled: boolean, onEvent: (eventType: string) => void): boolean {
+export function useEventStream(
+  enabled: boolean,
+  onEvent: (eventType: string) => void,
+  mockMode = false,
+): boolean {
   const [connected, setConnected] = useState(false);
 
   useEffect(() => {
@@ -287,10 +328,7 @@ export function useEventStream(enabled: boolean, onEvent: (eventType: string) =>
       setConnected(false);
       return;
     }
-    if (
-      (import.meta.env.VITE_MOCK_PREVIEW === 'true' || import.meta.env.DEV) &&
-      isMockPreviewEnabled()
-    ) {
+    if (__KMOCKGPU_MOCK_CAPABLE__ && mockMode) {
       let cancelled = false;
       let unsub: (() => void) | null = null;
       setConnected(true);
@@ -325,7 +363,7 @@ export function useEventStream(enabled: boolean, onEvent: (eventType: string) =>
       es.close();
       setConnected(false);
     };
-  }, [enabled, onEvent]);
+  }, [enabled, onEvent, mockMode]);
 
   return connected;
 }

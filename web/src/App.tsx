@@ -27,7 +27,7 @@ import {
 } from '@ant-design/icons';
 import {
   api,
-  isMockPreviewCapable,
+  isMockPreviewDefaultBuild,
   isMockPreviewEnabled,
   resetMockPreviewData,
   setDevMockPreviewEnabled,
@@ -52,7 +52,9 @@ function LoginScreen({
   mockMode: boolean;
   onSwitchAnonymous?: () => void;
 }) {
-  const [token, setToken] = useState(mockMode ? 'mock-preview-token' : '');
+  const [token, setToken] = useState(
+    __KMOCKGPU_MOCK_CAPABLE__ && mockMode ? 'mock-preview-token' : '',
+  );
   const [loading, setLoading] = useState(false);
 
   const handleSubmit = async () => {
@@ -104,7 +106,7 @@ function LoginScreen({
             进入控制台
           </Button>
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            {mockMode ? (
+            {__KMOCKGPU_MOCK_CAPABLE__ && mockMode ? (
               <>
                 本地 Mock 预览口令：<code className="kmock-mono">mock-preview-token</code>
                 {onSwitchAnonymous && (
@@ -135,12 +137,12 @@ export default function App() {
   const mockMode = isMockPreviewEnabled();
 
   const uiConfigQuery = useQuery({
-    queryKey: ['ui-config'],
+    queryKey: ['ui-config', mockMode],
     queryFn: api.getUIConfig,
   });
 
   const authQuery = useQuery({
-    queryKey: ['auth-me'],
+    queryKey: ['auth-me', mockMode],
     queryFn: api.getAuthMe,
   });
 
@@ -162,7 +164,7 @@ export default function App() {
     void queryClient.invalidateQueries({ queryKey: ['fault-policies'] });
   }, [queryClient]);
 
-  const sseConnected = useEventStream(authenticated, handleSSE);
+  const sseConnected = useEventStream(authenticated, handleSSE, mockMode);
 
   if (uiConfigQuery.isLoading || authQuery.isLoading) {
     return (
@@ -190,16 +192,18 @@ export default function App() {
               >
                 重试
               </Button>
-              {isMockPreviewCapable() && !mockMode && (
+              {__KMOCKGPU_MOCK_CAPABLE__ && !mockMode && (
                 <Button
                   type="primary"
                   onClick={() => {
-                    setDevMockPreviewEnabled(true);
-                    setMockRevision((v) => v + 1);
-                    queryClient.clear();
-                    void uiConfigQuery.refetch();
-                    void authQuery.refetch();
-                    message.success('已切换至本地 Mock 预览模式');
+                    const enabled = setDevMockPreviewEnabled(true);
+                    if (enabled) {
+                      queryClient.clear();
+                      setMockRevision((v) => v + 1);
+                      message.success('已切换至本地 Mock 预览模式');
+                    } else {
+                      message.error('无法启用本地 Mock 预览模式');
+                    }
                   }}
                 >
                   进入本地 Mock 预览
@@ -308,7 +312,7 @@ export default function App() {
           </Space>
         </Header>
 
-        {mockMode && (
+        {__KMOCKGPU_MOCK_CAPABLE__ && mockMode && (
           <Alert
             banner
             type="info"
@@ -319,7 +323,7 @@ export default function App() {
                   size="small"
                   onClick={async () => {
                     await resetMockPreviewData();
-                    queryClient.invalidateQueries();
+                    void queryClient.invalidateQueries();
                     message.success('已重置本地 Mock 集群演示数据');
                   }}
                 >
@@ -337,6 +341,19 @@ export default function App() {
                 >
                   {uiConfigQuery.data?.authMode === 'token' ? '切回匿名预览' : '预览 Token 登录页'}
                 </Button>
+                {!isMockPreviewDefaultBuild() && (
+                  <Button
+                    size="small"
+                    onClick={() => {
+                      setDevMockPreviewEnabled(false);
+                      queryClient.clear();
+                      setMockRevision((v) => v + 1);
+                      message.info('已退出本地 Mock 预览模式');
+                    }}
+                  >
+                    退出 Mock
+                  </Button>
+                )}
               </Space>
             }
           />

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Button,
@@ -50,6 +50,7 @@ export function NodePoolsPage() {
   const [modalOpen, setModalOpen] = useState(false);
   const [preview, setPreview] = useState<PreflightResult | null>(null);
   const [form] = Form.useForm();
+  const previewSeqRef = useRef(0);
 
   const poolsQuery = useQuery({ queryKey: ['node-pools'], queryFn: api.listNodePools });
   const profilesQuery = useQuery({ queryKey: ['profiles'], queryFn: api.listProfiles });
@@ -69,12 +70,17 @@ export function NodePoolsPage() {
   };
 
   const handlePreview = async () => {
+    const seq = ++previewSeqRef.current;
     try {
       const pool = await buildPoolFromForm();
       const res = await api.previewNodePool(pool);
-      setPreview(res);
+      if (previewSeqRef.current === seq) {
+        setPreview(res);
+      }
     } catch (err) {
-      message.error(err instanceof Error ? err.message : '预览失败');
+      if (previewSeqRef.current === seq) {
+        message.error(err instanceof Error ? err.message : '预览失败');
+      }
     }
   };
 
@@ -231,7 +237,14 @@ export function NodePoolsPage() {
         ]}
       >
         <Space direction="vertical" style={{ width: '100%' }}>
-          <Form form={form} layout="vertical" onValuesChange={() => setPreview(null)}>
+          <Form
+            form={form}
+            layout="vertical"
+            onValuesChange={() => {
+              previewSeqRef.current++;
+              setPreview(null);
+            }}
+          >
             <Form.Item name="name" label="节点池名称" rules={[{ required: true }]}>
               <Input placeholder="例如：pool-a100-training" />
             </Form.Item>

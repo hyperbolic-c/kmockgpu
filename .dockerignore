@@ -5,6 +5,9 @@ dist/
 shims/build/
 **/node_modules
 web/dist
+web/dist-mock
+web/.env*
+.env*
 pkg/console/ui/dist
 k8s-test-infra/
 mock-device-plugin/

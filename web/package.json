@@ -5,13 +5,13 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "dev:mock": "VITE_MOCK_PREVIEW=true vite",
+    "dev:mock": "vite --mode mock",
     "typecheck": "tsc --noEmit",
     "build": "tsc --noEmit && vite build",
-    "build:mock": "VITE_MOCK_PREVIEW=true tsc --noEmit && VITE_MOCK_PREVIEW=true vite build",
+    "build:mock": "tsc --noEmit && vite build --mode mock",
     "test": "vitest run",
     "preview": "vite preview",
-    "preview:mock": "npm run build:mock && vite preview --port 4173"
+    "preview:mock": "npm run build:mock && vite preview --mode mock --port 4173"
   },
   "dependencies": {
     "@ant-design/icons": "^5.6.1",

@@ -700,32 +700,118 @@ func TestCodexPhase4_P1_SharedCookieKey_CSRF_ExternalCRDProtection_AndOverridePe
 }
 
 // Regression: Console runs with readOnlyRootFilesystem: true; preflight worst-case proto projection MUST
-// perform zero disk I/O even when TMPDIR is unwritable / non-existent.
+// perform zero disk I/O across ALL 4 vendors even when TMPDIR is unwritable / non-existent.
 func TestPhase4_ReadOnlyRootFS_PreflightProjectionZeroDiskIO(t *testing.T) {
 	t.Setenv("TMPDIR", "/nonexistent-readonly-fs/tmp")
-	grp, err := presets.BuildAcceleratorGroup(presets.GroupBuildRequest{
-		PresetID: "nvidia-a100-80g",
-		Count:    2,
-		Mode:     presets.ModeWholeCard,
-		Fidelity: ownership.FidelityL1,
+	cases := []presets.GroupBuildRequest{
+		{PresetID: "nvidia-a100-80g", Count: 2, Mode: presets.ModeWholeCard, Fidelity: ownership.FidelityL1},
+		{PresetID: "ascend-910b4-32g", Count: 4, Mode: presets.ModeHAMi, Fidelity: ownership.FidelityL1},
+		{PresetID: "metax-c500-64g", Count: 2, Mode: presets.ModeHAMi, Fidelity: ownership.FidelityL1},
+		{PresetID: "kunlun-r200-32g", Count: 2, Mode: presets.ModeHAMi, Fidelity: ownership.FidelityL1},
+	}
+	for _, tc := range cases {
+		grp, err := presets.BuildAcceleratorGroup(tc)
+		if err != nil {
+			t.Fatalf("BuildAcceleratorGroup(%s): %v", tc.PresetID, err)
+		}
+		prof := &v1alpha1.MockNodeProfile{
+			APIVersion: v1alpha1.APIVersion,
+			Kind:       v1alpha1.KindProfile,
+			Metadata:   v1alpha1.ObjectMeta{Name: "ro-fs-" + tc.PresetID},
+			Spec: v1alpha1.NodeProfileSpec{
+				AcceleratorGroups: []v1alpha1.AcceleratorGroupSpec{grp},
+			},
+		}
+		prof.ApplyDefaults()
+		sz, limit, err := console.EstimateProfileWorstCaseProtoBytes(prof)
+		if err != nil {
+			t.Fatalf("EstimateProfileWorstCaseProtoBytes(%s) failed under unwritable TMPDIR: %v", tc.PresetID, err)
+		}
+		if sz <= 0 || sz > limit {
+			t.Fatalf("unexpected projected size %d (limit %d) for %s", sz, limit, tc.PresetID)
+		}
+	}
+}
+
+// Codex P0-2: Adding duplicate preset groups on the same node MUST terminate immediately with unique group names.
+func TestCodexPhase4_P0_02_DuplicatePresetGroupsNoHang(t *testing.T) {
+	ctx := context.Background()
+	cs := k8sfake.NewSimpleClientset(&corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "worker-dup",
+			Labels: map[string]string{"kubernetes.io/hostname": "worker-dup"},
+		},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		},
+	})
+	stRaw, _ := json.Marshal(agent.NodeStatusDoc{
+		SchemaVersion: "v1alpha1",
+		NodeName:      "worker-dup",
+		Phase:         agent.AgentPhaseIdle,
+		UpdatedAt:     time.Now().UTC(),
+		HeartbeatAt:   time.Now().UTC(),
+		Capabilities:  agent.NodeCapabilitiesSnapshot{L1Supported: true},
+	})
+	_, _ = cs.CoreV1().ConfigMaps("kmockgpu-system").Create(ctx, &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      controller.NodeStatusConfigMapName("worker-dup"),
+			Namespace: "kmockgpu-system",
+			Labels: map[string]string{
+				"kmockgpu.io/managed-by":    "kmockgpu-agent",
+				"kmockgpu.io/resource-kind": controller.NodeStatusKindValue,
+				"kmockgpu.io/target-node":   "worker-dup",
+			},
+		},
+		Data: map[string]string{"status.json": string(stRaw)},
+	}, metav1.CreateOptions{})
+
+	scheme := runtime.NewScheme()
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
+		controller.GVRMockAcceleratorProfile: "MockAcceleratorProfileList",
+		controller.GVRMockNodePool:           "MockNodePoolList",
+		controller.GVRMockFaultPolicy:        "MockFaultPolicyList",
+	})
+	store := console.NewKubeStore(cs, dyn, "kmockgpu-system", "")
+	srv, err := console.NewServer(console.Config{
+		Namespace:      "kmockgpu-system",
+		AuthMode:       console.AuthModeNone,
+		AllowAnonymous: true,
+		UIMode:         "disabled",
+		Store:          store,
 	})
 	if err != nil {
-		t.Fatalf("BuildAcceleratorGroup: %v", err)
+		t.Fatal(err)
 	}
-	prof := &v1alpha1.MockNodeProfile{
-		APIVersion: v1alpha1.APIVersion,
-		Kind:       v1alpha1.KindProfile,
-		Metadata:   v1alpha1.ObjectMeta{Name: "ro-fs-test"},
-		Spec: v1alpha1.NodeProfileSpec{
-			AcceleratorGroups: []v1alpha1.AcceleratorGroupSpec{grp},
-		},
-	}
-	prof.ApplyDefaults()
-	sz, limit, err := console.EstimateProfileWorstCaseProtoBytes(prof)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Submit 3 identical Ascend presets (triggers duplicate baseName deduplication).
+	payload := `{"groups":[
+		{"presetID":"ascend-910b4-32g","count":2,"mode":"whole-card","fidelity":"l1"},
+		{"presetID":"ascend-910b4-32g","count":2,"mode":"whole-card","fidelity":"l1"},
+		{"presetID":"ascend-910b4-32g","count":2,"mode":"whole-card","fidelity":"l1"}
+	]}`
+	client := &http.Client{Timeout: 3 * time.Second}
+	req, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/v1/nodes/worker-dup/gpu-config?dryRun=true", strings.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
 	if err != nil {
-		t.Fatalf("EstimateProfileWorstCaseProtoBytes failed under unwritable TMPDIR: %v", err)
+		t.Fatalf("duplicate preset dryRun hung or failed: %v", err)
 	}
-	if sz <= 0 || sz > limit {
-		t.Fatalf("unexpected projected size %d (limit %d)", sz, limit)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for duplicate preset dryRun, got %d", resp.StatusCode)
+	}
+	var env struct {
+		Data console.PreflightResult `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
+		t.Fatal(err)
+	}
+	// Note: 3 groups publishing the same whole-card resource triggers ownership overlap in schema check (422),
+	// or if distinct vendors/modes, passes — in ALL cases it MUST terminate promptly without infinite loop!
+	if len(env.Data.Checks) == 0 {
+		t.Fatal("expected preflight checks to be populated")
 	}
 }

@@ -198,11 +198,28 @@ jobs:
 
       - name: Build mock preview & production UI bundle, then embed into kmockgpu-console (-tags embed_ui)
         run: |
+          # Verify contaminated production env fails closed (Codex P1-3).
+          if VITE_MOCK_PREVIEW=true npm --prefix web run build 2>/dev/null; then
+            echo "ERROR: production build MUST fail closed when VITE_MOCK_PREVIEW=true!"
+            exit 1
+          fi
+          if NODE_ENV=development npm --prefix web run build 2>/dev/null; then
+            echo "ERROR: production build MUST fail closed when NODE_ENV=development!"
+            exit 1
+          fi
+          # Verify mock preview builds cleanly into isolated web/dist-mock (never web/dist).
           npm --prefix web run build:mock
-          grep -rq "local-mock-preview-cluster" web/dist/assets/
+          grep -rq "local-mock-preview-cluster" web/dist-mock/assets/
+          # Verify production build & Go embed contain ZERO mock code or mock markers (Codex P1-3 & P2).
           make build-console-ui
-          if grep -rq "local-mock-preview-cluster" pkg/console/ui/dist/assets/; then
-            echo "ERROR: mock preview fixtures leaked into production embedded UI bundle!"
+          for marker in "local-mock-preview-cluster" "mock-preview-token" "本地 Mock 预览模式"; do
+            if grep -rq "$marker" pkg/console/ui/dist/; then
+              echo "ERROR: mock marker '$marker' leaked into production embedded UI bundle!"
+              exit 1
+            fi
+          done
+          if ls pkg/console/ui/dist/assets/*mock* 2>/dev/null; then
+            echo "ERROR: mock chunk emitted into production embedded UI bundle!"
             exit 1
           fi
           ls -lh bin/kmockgpu-console pkg/console/ui/dist/index.html

@@ -459,11 +459,14 @@ func (s *Server) handleSetNodeGPUConfig(w http.ResponseWriter, r *http.Request) 
 				writeError(w, http.StatusUnprocessableEntity, "INVALID_PRESET_GROUP", berr.Error(), nil)
 				return
 			}
-			// Codex P2-02: Increment counter on the original base name to avoid duplicate suffixed names.
+			// Codex P0-2: Deduplicate repeated preset group names cleanly without infinite loop!
 			baseName := built.Name
 			idx := baseCounts[baseName]
 			candidate := baseName
-			for idx > 0 || usedNames[candidate] {
+			if idx > 0 {
+				candidate = fmt.Sprintf("%s-%d", baseName, idx)
+			}
+			for usedNames[candidate] {
 				idx++
 				candidate = fmt.Sprintf("%s-%d", baseName, idx)
 			}

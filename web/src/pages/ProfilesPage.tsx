@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import yaml from 'js-yaml';
 import {
@@ -55,16 +55,22 @@ export function ProfilesPage() {
   const [yamlText, setYamlText] = useState(SAMPLE_PROFILE_YAML);
   const [validation, setValidation] = useState<ProfileValidationResult | null>(null);
   const [saving, setSaving] = useState(false);
+  const validateSeqRef = useRef(0);
 
   const profilesQuery = useQuery({ queryKey: ['profiles'], queryFn: api.listProfiles });
   const presetsQuery = useQuery({ queryKey: ['presets'], queryFn: api.listPresets });
 
   const handleValidate = async () => {
+    const seq = ++validateSeqRef.current;
     try {
       const res = await api.validateProfile({ yaml: yamlText });
-      setValidation(res);
+      if (validateSeqRef.current === seq) {
+        setValidation(res);
+      }
     } catch (err) {
-      message.error(err instanceof Error ? err.message : '校验请求失败');
+      if (validateSeqRef.current === seq) {
+        message.error(err instanceof Error ? err.message : '校验请求失败');
+      }
     }
   };
 
@@ -142,7 +148,7 @@ export function ProfilesPage() {
                             <Space key={g.name} size={4}>
                               <VendorTag vendor={g.vendor} />
                               <span>
-                                {g.count}× {g.model} ({g.fidelity.toUpperCase()})
+                                {g.count}× {g.model} ({(g.fidelity ?? 'l1').toUpperCase()})
                               </span>
                             </Space>
                           ))}
@@ -253,6 +259,7 @@ export function ProfilesPage() {
             value={yamlText}
             onChange={(e) => {
               setYamlText(e.target.value);
+              validateSeqRef.current++;
               setValidation(null);
             }}
           />

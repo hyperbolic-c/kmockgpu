@@ -134,6 +134,11 @@ export const MOCK_PRESETS: Preset[] = [
 
 const GiB = 1024 * 1024 * 1024;
 
+export interface DeviceBaseline {
+  temperatureMilliC: number;
+  powerUsageMilliWatts: number;
+}
+
 export function makeMockDevices(params: {
   nodeName: string;
   groupName: string;
@@ -193,12 +198,25 @@ export interface MockClusterState {
   profiles: MockAcceleratorProfile[];
   nodePools: MockNodePool[];
   faultPolicies: MockFaultPolicy[];
+  deviceBaselines: Record<string, DeviceBaseline>;
+  faultExpiryMs: Record<string, number>;
 }
 
 export function createInitialMockState(): MockClusterState {
-  const now = new Date().toISOString();
+  const nowMs = Date.now();
+  const now = new Date(nowMs).toISOString();
+  const deviceBaselines: Record<string, DeviceBaseline> = {};
 
-  // Node 1: Active NVIDIA 4x A100 80GB (per-node), 2 pods allocated, 1 telemetry override
+  const recordBaselines = (devs: DeviceStatusSnapshot[]) => {
+    for (const d of devs) {
+      deviceBaselines[d.uid] = {
+        temperatureMilliC: d.temperatureMilliC,
+        powerUsageMilliWatts: d.powerUsageMilliWatts,
+      };
+    }
+  };
+
+  // Node 1: Active NVIDIA 4x A100 80GB (per-node), 1 multi-GPU pod allocated, 1 telemetry override
   const n1Devices = makeMockDevices({
     nodeName: 'gpu-node-01',
     groupName: 'nvidia-a100-80g-whole-card-pool',
@@ -209,6 +227,7 @@ export function createInitialMockState(): MockClusterState {
     baseTempMilliC: 54000,
     basePowerMilliW: 245000,
   });
+  recordBaselines(n1Devices);
   n1Devices[0].allocatedMemoryBytes = 80 * GiB;
   n1Devices[0].availableMemoryBytes = 0;
   n1Devices[0].allocatedComputeBP = 10000;
@@ -231,13 +250,14 @@ export function createInitialMockState(): MockClusterState {
     baseTempMilliC: 48000,
     basePowerMilliW: 190000,
   });
+  recordBaselines(n2Devices);
   n2Devices[0].allocatedMemoryBytes = 12 * GiB;
   n2Devices[0].availableMemoryBytes = 20 * GiB;
   n2Devices[0].allocatedComputeBP = 5000;
   n2Devices[2].healthy = false;
   n2Devices[2].activeFaults = ['device_lost'];
 
-  // Node 3: Blocked heterogeneous node (2x H100 DRA + 2x MetaX C500 L1-A), active Pod blocking reload
+  // Node 3: Blocked heterogeneous node (2x H100 DRA + 2x MetaX C500 L1-A), active DP Pod blocking reload
   const n3H100 = makeMockDevices({
     nodeName: 'gpu-node-03',
     groupName: 'nvidia-h100-dra-pool',
@@ -249,9 +269,6 @@ export function createInitialMockState(): MockClusterState {
     basePowerMilliW: 410000,
     startIndex: 0,
   });
-  n3H100[0].allocatedMemoryBytes = 80 * GiB;
-  n3H100[0].availableMemoryBytes = 0;
-  n3H100[0].allocatedComputeBP = 10000;
   const n3MetaX = makeMockDevices({
     nodeName: 'gpu-node-03',
     groupName: 'metax-c500-whole-card-pool',
@@ -264,8 +281,12 @@ export function createInitialMockState(): MockClusterState {
     startIndex: 2,
   });
   const n3Devices = [...n3H100, ...n3MetaX];
+  recordBaselines(n3Devices);
+  n3MetaX[0].allocatedMemoryBytes = 64 * GiB;
+  n3MetaX[0].availableMemoryBytes = 0;
+  n3MetaX[0].allocatedComputeBP = 10000;
 
-  // Node 5: Active KunlunXin 4x R300 (no NRI)
+  // Node 5: Active KunlunXin 4x R300 (no NRI, externally managed by argocd)
   const n5Devices = makeMockDevices({
     nodeName: 'gpu-node-05',
     groupName: 'kunlun-r300-pool',
@@ -276,6 +297,7 @@ export function createInitialMockState(): MockClusterState {
     baseTempMilliC: 44000,
     basePowerMilliW: 155000,
   });
+  recordBaselines(n5Devices);
 
   const nodes: NodeDetail[] = [
     {
@@ -283,8 +305,8 @@ export function createInitialMockState(): MockClusterState {
       ready: true,
       labels: {
         'kubernetes.io/hostname': 'gpu-node-01',
-        'role': 'ai-training',
-        'zone': 'az-east-1',
+        role: 'ai-training',
+        zone: 'az-east-1',
         'kmockgpu.io/managed': 'true',
       },
       kubeletVersion: 'v1.37.0',
@@ -351,6 +373,7 @@ export function createInitialMockState(): MockClusterState {
             namespace: 'ml-training',
             podName: 'llama3-70b-worker-0',
             containerName: 'trainer',
+            source: 'device-plugin',
             phase: 'Active',
             entries: [
               {
@@ -377,8 +400,8 @@ export function createInitialMockState(): MockClusterState {
       ready: true,
       labels: {
         'kubernetes.io/hostname': 'gpu-node-02',
-        'role': 'ascend-pool',
-        'zone': 'az-east-1',
+        role: 'ascend-pool',
+        zone: 'az-east-1',
         'kmockgpu.io/managed': 'true',
       },
       kubeletVersion: 'v1.37.0',
@@ -441,6 +464,7 @@ export function createInitialMockState(): MockClusterState {
             namespace: 'inference',
             podName: 'qwen2-5-serving-5f8d',
             containerName: 'vllm-ascend',
+            source: 'hami',
             phase: 'Active',
             entries: [
               {
@@ -460,8 +484,8 @@ export function createInitialMockState(): MockClusterState {
       ready: true,
       labels: {
         'kubernetes.io/hostname': 'gpu-node-03',
-        'role': 'heterogeneous',
-        'zone': 'az-east-2',
+        role: 'heterogeneous',
+        zone: 'az-east-2',
         'kmockgpu.io/managed': 'true',
       },
       kubeletVersion: 'v1.37.0',
@@ -491,7 +515,7 @@ export function createInitialMockState(): MockClusterState {
             namespace: 'ml-eval',
             podName: 'deepseek-bench-0',
             containerName: 'evaluator',
-            devices: [n3H100[0].uid],
+            devices: [n3MetaX[0].uid],
           },
         ],
         updatedAt: now,
@@ -542,13 +566,14 @@ export function createInitialMockState(): MockClusterState {
             namespace: 'ml-eval',
             podName: 'deepseek-bench-0',
             containerName: 'evaluator',
+            source: 'device-plugin',
             phase: 'Active',
             entries: [
               {
-                vendor: 'nvidia',
-                resourceName: 'gpu.nvidia.kmockgpu.io',
-                deviceUID: n3H100[0].uid,
-                memoryBytes: 80 * GiB,
+                vendor: 'metax',
+                resourceName: 'metax-tech.com/gpu',
+                deviceUID: n3MetaX[0].uid,
+                memoryBytes: 64 * GiB,
                 computeBasisPoints: 10000,
               },
             ],
@@ -561,8 +586,8 @@ export function createInitialMockState(): MockClusterState {
       ready: true,
       labels: {
         'kubernetes.io/hostname': 'gpu-node-04',
-        'role': 'ai-sim',
-        'zone': 'az-east-2',
+        role: 'ai-sim',
+        zone: 'az-east-2',
       },
       kubeletVersion: 'v1.37.0',
       osImage: 'Debian GNU/Linux 13 (trixie)',
@@ -602,8 +627,8 @@ export function createInitialMockState(): MockClusterState {
       ready: true,
       labels: {
         'kubernetes.io/hostname': 'gpu-node-05',
-        'role': 'kunlun-edge',
-        'zone': 'az-west-1',
+        role: 'kunlun-edge',
+        zone: 'az-west-1',
         'kmockgpu.io/managed': 'true',
       },
       kubeletVersion: 'v1.35.2+k3s1',
@@ -615,7 +640,7 @@ export function createInitialMockState(): MockClusterState {
       poolName: 'pool-kunlun-edge',
       profileName: 'profile-kunlun-r300',
       bindingMode: 'node-pool',
-      managedBy: 'gitops',
+      managedBy: 'argocd',
       status: {
         schemaVersion: 'v1alpha1',
         nodeName: 'gpu-node-05',
@@ -664,8 +689,8 @@ export function createInitialMockState(): MockClusterState {
       ready: false,
       labels: {
         'kubernetes.io/hostname': 'gpu-node-06',
-        'role': 'ai-sim',
-        'zone': 'az-west-1',
+        role: 'ai-sim',
+        zone: 'az-west-1',
       },
       kubeletVersion: 'v1.37.0',
       osImage: 'Debian GNU/Linux 13 (trixie)',
@@ -678,6 +703,35 @@ export function createInitialMockState(): MockClusterState {
   ];
 
   const profiles: MockAcceleratorProfile[] = [
+    {
+      apiVersion: 'kmockgpu.io/v1alpha1',
+      kind: 'MockAcceleratorProfile',
+      metadata: {
+        name: 'node-gpu-node-01',
+        labels: {
+          'kmockgpu.io/managed-by': 'kmockgpu-console',
+          'kmockgpu.io/binding-mode': 'per-node',
+          'kmockgpu.io/target-node': 'gpu-node-01',
+        },
+        annotations: {
+          'kmockgpu.io/target-node': 'gpu-node-01',
+        },
+      },
+      spec: {
+        kernelLog: { mode: 'simulated', hostWriteAuthorized: false },
+        acceleratorGroups: [
+          {
+            name: 'nvidia-a100-80g-whole-card-pool',
+            vendor: 'nvidia',
+            fidelity: 'l1',
+            model: 'NVIDIA-A100-SXM4-80GB',
+            driverVersion: '550.90.07',
+            count: 4,
+            resources: { physical: { memoryBytes: 80 * GiB, powerLimitMilliWatts: 400000 } },
+          },
+        ],
+      },
+    },
     {
       apiVersion: 'kmockgpu.io/v1alpha1',
       kind: 'MockAcceleratorProfile',
@@ -824,6 +878,10 @@ export function createInitialMockState(): MockClusterState {
         labels: {
           'kmockgpu.io/managed-by': 'kmockgpu-console',
           'kmockgpu.io/binding-mode': 'per-node',
+          'kmockgpu.io/target-node': 'gpu-node-01',
+        },
+        annotations: {
+          'kmockgpu.io/target-node': 'gpu-node-01',
         },
       },
       spec: {
@@ -834,6 +892,31 @@ export function createInitialMockState(): MockClusterState {
       status: {
         matchedNodes: ['gpu-node-01'],
         syncedNodes: ['gpu-node-01'],
+        conflictedNodes: [],
+      },
+    },
+    {
+      apiVersion: 'kmockgpu.io/v1alpha1',
+      kind: 'MockNodePool',
+      metadata: {
+        name: 'node-gpu-node-03',
+        labels: {
+          'kmockgpu.io/managed-by': 'kmockgpu-console',
+          'kmockgpu.io/binding-mode': 'per-node',
+          'kmockgpu.io/target-node': 'gpu-node-03',
+        },
+        annotations: {
+          'kmockgpu.io/target-node': 'gpu-node-03',
+        },
+      },
+      spec: {
+        nodeSelector: { 'kubernetes.io/hostname': 'gpu-node-03' },
+        profileRef: 'profile-mixed-h100-metax',
+        paused: false,
+      },
+      status: {
+        matchedNodes: ['gpu-node-03'],
+        syncedNodes: ['gpu-node-03'],
         conflictedNodes: [],
       },
     },
@@ -878,5 +961,9 @@ export function createInitialMockState(): MockClusterState {
     profiles,
     nodePools,
     faultPolicies,
+    deviceBaselines,
+    faultExpiryMs: {
+      'drill-ascend-card2-lost': nowMs + 30 * 60 * 1000,
+    },
   };
 }

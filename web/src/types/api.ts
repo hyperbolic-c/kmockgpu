@@ -114,6 +114,7 @@ export interface AllocationStatusSnapshot {
   namespace: string;
   podName: string;
   containerName: string;
+  source?: 'device-plugin' | 'hami' | 'dra' | 'pod-resources';
   phase: string;
   entries: AllocationEntrySnapshot[];
 }
