@@ -196,9 +196,15 @@ jobs:
           fi
           make test-ui
 
-      - name: Build production UI bundle & embed into kmockgpu-console (-tags embed_ui)
+      - name: Build mock preview & production UI bundle, then embed into kmockgpu-console (-tags embed_ui)
         run: |
+          npm --prefix web run build:mock
+          grep -rq "local-mock-preview-cluster" web/dist/assets/
           make build-console-ui
+          if grep -rq "local-mock-preview-cluster" pkg/console/ui/dist/assets/; then
+            echo "ERROR: mock preview fixtures leaked into production embedded UI bundle!"
+            exit 1
+          fi
           ls -lh bin/kmockgpu-console pkg/console/ui/dist/index.html
           go test -race -tags embed_ui -count=1 -v ./tests/phase4/...
 

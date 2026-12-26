@@ -25,7 +25,16 @@ import {
   LogoutOutlined,
   ReloadOutlined,
 } from '@ant-design/icons';
-import { api, setUnauthorizedHandler, useEventStream } from './api/client';
+import {
+  api,
+  isMockPreviewCapable,
+  isMockPreviewEnabled,
+  resetMockPreviewData,
+  setDevMockPreviewEnabled,
+  setUnauthorizedHandler,
+  toggleMockPreviewAuthMode,
+  useEventStream,
+} from './api/client';
 import { OverviewPage } from './pages/OverviewPage';
 import { NodesPage } from './pages/NodesPage';
 import { ProfilesPage } from './pages/ProfilesPage';
@@ -34,8 +43,16 @@ import { FaultLabPage } from './pages/FaultLabPage';
 
 const { Header, Sider, Content } = Layout;
 
-function LoginScreen({ onSuccess }: { onSuccess: () => void }) {
-  const [token, setToken] = useState('');
+function LoginScreen({
+  onSuccess,
+  mockMode,
+  onSwitchAnonymous,
+}: {
+  onSuccess: () => void;
+  mockMode: boolean;
+  onSwitchAnonymous?: () => void;
+}) {
+  const [token, setToken] = useState(mockMode ? 'mock-preview-token' : '');
   const [loading, setLoading] = useState(false);
 
   const handleSubmit = async () => {
@@ -87,8 +104,22 @@ function LoginScreen({ onSuccess }: { onSuccess: () => void }) {
             进入控制台
           </Button>
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            提示：通过 Helm 部署时，可使用{' '}
-            <code className="kmock-mono">kubectl get secret kmockgpu-console-auth</code> 获取口令。
+            {mockMode ? (
+              <>
+                本地 Mock 预览口令：<code className="kmock-mono">mock-preview-token</code>
+                {onSwitchAnonymous && (
+                  <>
+                    {' · '}
+                    <Typography.Link onClick={onSwitchAnonymous}>切回匿名预览</Typography.Link>
+                  </>
+                )}
+              </>
+            ) : (
+              <>
+                提示：通过 Helm 部署时，可使用{' '}
+                <code className="kmock-mono">kubectl get secret kmockgpu-console-auth</code> 获取口令。
+              </>
+            )}
           </Typography.Text>
         </Space>
       </Card>
@@ -100,6 +131,8 @@ export default function App() {
   const location = useLocation();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const [, setMockRevision] = useState(0);
+  const mockMode = isMockPreviewEnabled();
 
   const uiConfigQuery = useQuery({
     queryKey: ['ui-config'],
@@ -148,14 +181,31 @@ export default function App() {
           message="无法连接 kmockgpu Console"
           description="获取控制台配置或鉴权状态失败，请检查服务端健康状态后重试。"
           action={
-            <Button
-              onClick={() => {
-                void uiConfigQuery.refetch();
-                void authQuery.refetch();
-              }}
-            >
-              重试
-            </Button>
+            <Space>
+              <Button
+                onClick={() => {
+                  void uiConfigQuery.refetch();
+                  void authQuery.refetch();
+                }}
+              >
+                重试
+              </Button>
+              {isMockPreviewCapable() && !mockMode && (
+                <Button
+                  type="primary"
+                  onClick={() => {
+                    setDevMockPreviewEnabled(true);
+                    setMockRevision((v) => v + 1);
+                    queryClient.clear();
+                    void uiConfigQuery.refetch();
+                    void authQuery.refetch();
+                    message.success('已切换至本地 Mock 预览模式');
+                  }}
+                >
+                  进入本地 Mock 预览
+                </Button>
+              )}
+            </Space>
           }
         />
       </div>
@@ -163,7 +213,22 @@ export default function App() {
   }
 
   if (!authenticated && uiConfigQuery.data.authMode === 'token') {
-    return <LoginScreen onSuccess={() => void authQuery.refetch()} />;
+    return (
+      <LoginScreen
+        mockMode={mockMode}
+        onSuccess={() => void authQuery.refetch()}
+        onSwitchAnonymous={
+          mockMode
+            ? async () => {
+                await toggleMockPreviewAuthMode('none');
+                queryClient.clear();
+                void uiConfigQuery.refetch();
+                void authQuery.refetch();
+              }
+            : undefined
+        }
+      />
+    );
   }
 
   const menuItems = [
@@ -243,7 +308,41 @@ export default function App() {
           </Space>
         </Header>
 
-        {uiConfigQuery.data?.authMode === 'none' && (
+        {mockMode && (
+          <Alert
+            banner
+            type="info"
+            message="本地 Mock 预览模式（内存模拟 6 节点 · 4 厂商异构集群，支持全量交互演练，未连接真实 Kubernetes 集群）"
+            action={
+              <Space size="small">
+                <Button
+                  size="small"
+                  onClick={async () => {
+                    await resetMockPreviewData();
+                    queryClient.invalidateQueries();
+                    message.success('已重置本地 Mock 集群演示数据');
+                  }}
+                >
+                  重置演示数据
+                </Button>
+                <Button
+                  size="small"
+                  onClick={async () => {
+                    const nextMode = uiConfigQuery.data?.authMode === 'token' ? 'none' : 'token';
+                    await toggleMockPreviewAuthMode(nextMode);
+                    queryClient.clear();
+                    void uiConfigQuery.refetch();
+                    void authQuery.refetch();
+                  }}
+                >
+                  {uiConfigQuery.data?.authMode === 'token' ? '切回匿名预览' : '预览 Token 登录页'}
+                </Button>
+              </Space>
+            }
+          />
+        )}
+
+        {!mockMode && uiConfigQuery.data?.authMode === 'none' && (
           <Alert
             banner
             type="warning"

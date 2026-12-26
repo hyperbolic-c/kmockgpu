@@ -15,6 +15,67 @@ import type {
   UIConfig,
 } from '../types/api';
 
+const MOCK_BUILD_ENABLED = import.meta.env.VITE_MOCK_PREVIEW === 'true';
+const DEV_MOCK_CAPABLE = import.meta.env.DEV;
+const DEV_MOCK_STORAGE_KEY = 'kmockgpu_dev_mock_preview';
+
+export function isMockPreviewCapable(): boolean {
+  return MOCK_BUILD_ENABLED || DEV_MOCK_CAPABLE;
+}
+
+export function isMockPreviewEnabled(): boolean {
+  if (MOCK_BUILD_ENABLED) {
+    return true;
+  }
+  if (!DEV_MOCK_CAPABLE) {
+    return false;
+  }
+  if (typeof window !== 'undefined') {
+    const q = new URLSearchParams(window.location.search).get('mock');
+    if (q === '1' || q === 'true') return true;
+    if (q === '0' || q === 'false') return false;
+    try {
+      return window.sessionStorage.getItem(DEV_MOCK_STORAGE_KEY) === '1';
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export function setDevMockPreviewEnabled(enabled: boolean): void {
+  if (!DEV_MOCK_CAPABLE || typeof window === 'undefined') return;
+  try {
+    if (enabled) {
+      window.sessionStorage.setItem(DEV_MOCK_STORAGE_KEY, '1');
+    } else {
+      window.sessionStorage.removeItem(DEV_MOCK_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors in restricted environments
+  }
+}
+
+export async function resetMockPreviewData(): Promise<void> {
+  if (
+    (import.meta.env.VITE_MOCK_PREVIEW === 'true' || import.meta.env.DEV) &&
+    isMockPreviewEnabled()
+  ) {
+    const mod = await import('../mock/mockServer');
+    mod.resetMockState();
+  }
+}
+
+export async function toggleMockPreviewAuthMode(mode: 'token' | 'none'): Promise<void> {
+  if (
+    (import.meta.env.VITE_MOCK_PREVIEW === 'true' || import.meta.env.DEV) &&
+    isMockPreviewEnabled()
+  ) {
+    const mod = await import('../mock/mockServer');
+    mod.setMockAuthMode(mode);
+  }
+}
+
 let onUnauthorizedHandler: (() => void) | null = null;
 
 export function setUnauthorizedHandler(fn: (() => void) | null) {
@@ -35,6 +96,24 @@ export class APIError extends Error {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  if (
+    (import.meta.env.VITE_MOCK_PREVIEW === 'true' || import.meta.env.DEV) &&
+    isMockPreviewEnabled()
+  ) {
+    const mod = await import('../mock/mockServer');
+    try {
+      return await mod.handleMockRequest<T>(path, init);
+    } catch (err) {
+      if (err instanceof mod.MockAPIError) {
+        if (err.status === 401 && path !== '/api/v1/auth/login' && onUnauthorizedHandler) {
+          onUnauthorizedHandler();
+        }
+        throw new APIError(err.status, err.code, err.message, err.details);
+      }
+      throw err;
+    }
+  }
+
   const res = await fetch(path, {
     credentials: 'same-origin',
     headers: {
@@ -207,6 +286,23 @@ export function useEventStream(enabled: boolean, onEvent: (eventType: string) =>
     if (!enabled) {
       setConnected(false);
       return;
+    }
+    if (
+      (import.meta.env.VITE_MOCK_PREVIEW === 'true' || import.meta.env.DEV) &&
+      isMockPreviewEnabled()
+    ) {
+      let cancelled = false;
+      let unsub: (() => void) | null = null;
+      setConnected(true);
+      void import('../mock/mockServer').then((mod) => {
+        if (cancelled) return;
+        unsub = mod.subscribeMockEvents(onEvent);
+      });
+      return () => {
+        cancelled = true;
+        unsub?.();
+        setConnected(false);
+      };
     }
     const es = new EventSource('/api/v1/events/stream', { withCredentials: true });
     es.onopen = () => setConnected(true);

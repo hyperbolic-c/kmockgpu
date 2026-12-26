@@ -1,7 +1,7 @@
 GO ?= go
 TEST_FLAGS ?= -race -count=1
 
-.PHONY: all build build-ui build-console-ui test test-ui test-phase0 test-phase1a test-phase1b test-phase1c test-phase2 test-phase3 test-phase4 vet fmt clean
+.PHONY: all build build-ui build-console-ui dev-ui-mock preview-ui-mock test test-ui test-phase0 test-phase1a test-phase1b test-phase1c test-phase2 test-phase3 test-phase4 vet fmt clean
 
 all: vet build test
 
@@ -24,6 +24,12 @@ build-ui:
 build-console-ui: build-ui
 	mkdir -p bin
 	$(GO) build -tags embed_ui -o bin/kmockgpu-console ./cmd/kmockgpu-console
+
+dev-ui-mock:
+	npm --prefix web run dev:mock
+
+preview-ui-mock:
+	npm --prefix web run preview:mock
 
 test-ui:
 	npm --prefix web run typecheck
